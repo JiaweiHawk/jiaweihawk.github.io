@@ -949,6 +949,7 @@ struct NetClientState {
 
 - `info`：指向 `NetClientInfo` 行为表，决定这个节点“是什么”（NIC/TAP 等）以及“能做什么”
 - `peer`：指向配对的对端节点，是前后端关联的唯一桥梁
+- `incoming_queue`：本节点的接收暂存队列：发送方优先把数据同步投递给对端 `NetClientInfo` 的收包回调，对端暂时收不下时才暂存到队列中，待其就绪后再重新投递
 
 #### struct NetClientInfo
 
@@ -987,6 +988,148 @@ typedef struct NetClientInfo {
 ```
 
 其中最重要的是收包方向的两个回调 **receive**/**receive_iov**，前后端正是靠它们完成数据面的互通：guest 发包时，前端节点通过 `nc->peer` 找到后端节点，调用后端 `info->receive_iov`，把报文交给后端处理；反过来，host 侧有报文到达时，后端节点同样通过 `peer` 调用前端 `info->receive`，把报文送进 guest。
+
+#### struct NetQueue
+
+[**struct NetQueue**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/queue.c#L52) 是节点的接收暂存队列，如下所示：
+
+```c
+struct NetQueue {
+    void *opaque;
+    uint32_t nq_maxlen;
+    uint32_t nq_count;
+    NetQueueDeliverFunc *deliver;
+
+    QTAILQ_HEAD(, NetPacket) packets;
+
+    unsigned delivering : 1;
+};
+```
+
+其中`packets`为暂存数据的链表；而`deliver`为投递的回调函数，由它最终调用本节点 `NetClientInfo` 的 **receive**/**receive_iov** 完成接收。需要注意的是，**packets 链表并非收包的必经之路，而是兜底路径**。
+
+对于`-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1` 的前后端，其 `NetClientState` 都会经由 [**qemu_new_net_queue()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/queue.c#L63) 创建各自的 `NetQueue`，如下所示：
+
+```c
+// 前端
+//#0  qemu_new_net_queue (deliver=0x555555b83880 <qemu_deliver_packet_iov>, opaque=0x555557da3b08)
+//    at ../net/queue.c:65
+//#1  0x0000555555b82472 in qemu_net_client_setup (nc=0x555557da3b08, 
+//    info=0x555556da1440 <net_virtio_info>, peer=0x55555711d2c0, model=0x555557d75ac0 "virtio-net-pci", 
+//    name=0x0, destructor=0x0, is_datapath=0x1) at ../net/net.c:285
+//#2  0x0000555555b827ac in qemu_new_nic (info=0x555556da1440 <net_virtio_info>, conf=0x555557d690d0, 
+//    model=0x555557d75ac0 "virtio-net-pci", name=0x0, reentrancy_guard=0x555557d68e78, 
+//    opaque=0x555557d68de0) at ../net/net.c:344
+//#3  0x0000555555ccec95 in virtio_net_device_realize (dev=0x555557d68de0, errp=0x7fffffffcee8)
+//    at ../hw/net/virtio-net.c:3782
+//#4  0x0000555555d06398 in virtio_device_realize (dev=0x555557d68de0, errp=0x7fffffffcf30)
+//    at ../hw/virtio/virtio.c:3748
+//#5  0x0000555555d97ddc in device_set_realized (obj=0x555557d68de0, value=0x1, errp=0x7fffffffd1d0)
+//    at ../hw/core/qdev.c:510
+//#6  0x0000555555da30a8 in property_set_bool (obj=0x555557d68de0, v=0x5555571385a0, 
+//    name=0x5555561775c9 "realized", opaque=0x555556efcbc0, errp=0x7fffffffd1d0) at ../qom/object.c:2358
+//#7  0x0000555555da0e6f in object_property_set (obj=0x555557d68de0, name=0x5555561775c9 "realized", 
+//    v=0x5555571385a0, errp=0x7fffffffd1d0) at ../qom/object.c:1472
+//#8  0x0000555555da593c in object_property_set_qobject (obj=0x555557d68de0, 
+//    name=0x5555561775c9 "realized", value=0x555557d75ba0, errp=0x7fffffffd1d0)
+//    at ../qom/qom-qobject.c:28
+//#9  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d68de0, 
+//    name=0x5555561775c9 "realized", value=0x1, errp=0x7fffffffd1d0) at ../qom/object.c:1541
+//#10 0x0000555555d97516 in qdev_realize (dev=0x555557d68de0, bus=0x555557d68d60, errp=0x7fffffffd1d0)
+//    at ../hw/core/qdev.c:292
+//#11 0x0000555555d16544 in virtio_net_pci_realize (vpci_dev=0x555557d608f0, errp=0x7fffffffd1d0)
+//    at ../hw/virtio/virtio-net-pci.c:64
+//#12 0x0000555555ae7fed in virtio_pci_realize (pci_dev=0x555557d608f0, errp=0x7fffffffd1d0)
+//    at ../hw/virtio/virtio-pci.c:2407
+//#13 0x0000555555a1b815 in pci_qdev_realize (qdev=0x555557d608f0, errp=0x7fffffffd290)
+//    at ../hw/pci/pci.c:2093
+//#14 0x0000555555ae83ff in virtio_pci_dc_realize (qdev=0x555557d608f0, errp=0x7fffffffd290)
+//    at ../hw/virtio/virtio-pci.c:2501
+//#15 0x0000555555d97ddc in device_set_realized (obj=0x555557d608f0, value=0x1, errp=0x7fffffffd4c0)
+//    at ../hw/core/qdev.c:510
+//#16 0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, v=0x55555710fb60, 
+//    name=0x5555561775c9 "realized", opaque=0x555556efcbc0, errp=0x7fffffffd4c0) at ../qom/object.c:2358
+//#17 0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, name=0x5555561775c9 "realized", 
+//    v=0x55555710fb60, errp=0x7fffffffd4c0) at ../qom/object.c:1472
+//#18 0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4c0)
+//    at ../qom/qom-qobject.c:28
+//#19 0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x1, errp=0x7fffffffd4c0) at ../qom/object.c:1541
+//#20 0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, bus=0x555557ca2d70, errp=0x7fffffffd4c0)
+//    at ../hw/core/qdev.c:292
+//#21 0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, from_json=0x0, 
+//    errp=0x7fffffffd4c0) at ../system/qdev-monitor.c:718
+//#22 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, errp=0x555556e83800 <error_fatal>)
+//    at ../system/qdev-monitor.c:737
+//#23 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#24 0x0000555555f6dccd in qemu_opts_foreach (list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, errp=0x555556e83800 <error_fatal>)
+//    at ../util/qemu-option.c:1135
+//#25 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#26 0x0000555555b34d6b in qmp_x_exit_preconfig (errp=0x555556e83800 <error_fatal>)
+//    at ../system/vl.c:2706
+//#27 0x0000555555b377ea in qemu_init (argc=0x26, argv=0x7fffffffd968) at ../system/vl.c:3739
+//#28 0x0000555555d92c58 in main (argc=0x26, argv=0x7fffffffd968) at ../system/main.c:47
+//#29 0x00007ffff7b62ca8 in __libc_start_call_main (main=main@entry=0x555555d92c38 <main>, 
+//    argc=argc@entry=0x26, argv=argv@entry=0x7fffffffd968) at ../sysdeps/nptl/libc_start_call_main.h:58
+//#30 0x00007ffff7b62d65 in __libc_start_main_impl (main=0x555555d92c38 <main>, argc=0x26, 
+//    argv=0x7fffffffd968, init=<optimized out>, fini=<optimized out>, rtld_fini=<optimized out>, 
+//    stack_end=0x7fffffffd958) at ../csu/libc-start.c:360
+//#31 0x000055555584b661 in _start ()
+
+
+// 后端
+//#0  qemu_new_net_queue (deliver=0x555555b83880 <qemu_deliver_packet_iov>, 
+//    opaque=0x55555711d2c0) at ../net/queue.c:65
+//#1  0x0000555555b82472 in qemu_net_client_setup (nc=0x55555711d2c0, 
+//    info=0x555556d801c0 <net_tap_info>, peer=0x0, model=0x555556122e15 "tap", 
+//    name=0x55555711cb60 "net", 
+//    destructor=0x555555b8231e <qemu_net_client_destructor>, is_datapath=0x1)
+//    at ../net/net.c:285
+//#2  0x0000555555b82567 in qemu_new_net_client (
+//    info=0x555556d801c0 <net_tap_info>, peer=0x0, model=0x555556122e15 "tap", 
+//    name=0x55555711cb60 "net") at ../net/net.c:301
+//#3  0x0000555555b8d345 in net_tap_fd_init (peer=0x0, 
+//    model=0x555556122e15 "tap", name=0x55555711cb60 "net", fd=0xb, 
+//    vnet_hdr=0x1) at ../net/tap.c:420
+//#4  0x0000555555b8e095 in net_init_tap_one (tap=0x55555711c610, peer=0x0, 
+//    model=0x555556122e15 "tap", name=0x55555711cb60 "net", 
+//    ifname=0x7fffffffd3f0 "tap_for_l1", script=0x555556efa360 "no", 
+//    downscript=0x555556ef9280 "no", vhostfdname=0x0, vnet_hdr=0x1, fd=0xb, 
+//    errp=0x7fffffffd478) at ../net/tap.c:707
+//#5  0x0000555555b8f150 in net_init_tap (netdev=0x55555711c600, 
+//    name=0x55555711cb60 "net", peer=0x0, errp=0x555556e83800 <error_fatal>)
+//    at ../net/tap.c:1021
+//#6  0x0000555555b85242 in net_client_init1 (netdev=0x55555711c600, 
+//    is_netdev=0x1, errp=0x555556e83800 <error_fatal>) at ../net/net.c:1320
+//#7  0x0000555555b855ed in net_client_init (opts=0x555556ef8f20, is_netdev=0x1, 
+//    errp=0x555556e83800 <error_fatal>) at ../net/net.c:1428
+//#8  0x0000555555b86240 in net_init_netdev (dummy=0x0, opts=0x555556ef8f20, 
+//    errp=0x555556e83800 <error_fatal>) at ../net/net.c:1747
+//#9  0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7fcc0 <qemu_netdev_opts>, 
+//    func=0x555555b861d7 <net_init_netdev>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#10 0x0000555555b86774 in net_init_clients () at ../net/net.c:1857
+//#11 0x0000555555b32fb0 in qemu_create_late_backends () at ../system/vl.c:2011
+//#12 0x0000555555b37745 in qemu_init (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/vl.c:3712
+//#13 0x0000555555d92c58 in main (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/main.c:47
+//#14 0x00007ffff7b62ca8 in __libc_start_call_main (
+//    main=main@entry=0x555555d92c38 <main>, argc=argc@entry=0x26, 
+//    argv=argv@entry=0x7fffffffd968)
+//    at ../sysdeps/nptl/libc_start_call_main.h:58
+//#15 0x00007ffff7b62d65 in __libc_start_main_impl (main=0x555555d92c38 <main>, 
+//    argc=0x26, argv=0x7fffffffd968, init=<optimized out>, 
+//    fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffffffd958)
+//    at ../csu/libc-start.c:360
+//#16 0x000055555584b661 in _start ()
+```
+
+可以看到，前后端注册的 `deliver` 回调都是 [**qemu_deliver_packet_iov()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L817)：其会选择接收节点 `NetClientInfo` 的 `receive_iov` 或 `receive` 完成真正的接收，进而把报文交到 guest 或 host。前端与后端各自收包路径的调用栈，在下文分别展开
 
 ### 前端
 
