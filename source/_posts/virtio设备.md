@@ -950,6 +950,7 @@ struct NetClientState {
 - `info`：指向 `NetClientInfo` 行为表，决定这个节点“是什么”（NIC/TAP 等）以及“能做什么”
 - `peer`：指向配对的对端节点，是前后端关联的唯一桥梁
 - `incoming_queue`：本节点的接收暂存队列：发送方优先把数据同步投递给对端 `NetClientInfo` 的收包回调，对端暂时收不下时才暂存到队列中，待其就绪后再重新投递
+- `next`：链表指针，所有 `NetClientState` 都通过它挂入全局的 [**net_clients**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L66) 队列，后续前端正是借助这一链表按 `id` 查找其后端
 
 #### struct NetClientInfo
 
@@ -1428,11 +1429,11 @@ static NetClientInfo net_tap_info = {
 
 ## 启动过程
 
-这里详细介绍一下`-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1`命令行的网卡的启动过程
+这里详细介绍一下 `-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1` 这组命令行参数对应网卡的启动过程
 
 ### 创建后端
 
-由于前端依赖于后端，所以后端往往先于前端构建。qemu会在[**qemu_create_late_backends()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2005)中创建大部分设备后端，其中调用[**net_init_clients()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1848)创建网卡后端，如下所示
+由于前端依赖于后端，所以后端往往先于前端构建。qemu 会在 [**qemu_create_late_backends()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2005) 中创建网卡等设备后端，其中调用 [**net_init_clients()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1848) 完成网卡后端的创建，如下所示
 
 ```c
 //#0  net_init_clients () at ../net/net.c:1851
@@ -1470,7 +1471,7 @@ void net_init_clients(void)
 }
 ```
 
-可以看到，其会调用[**net_init_netdev()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1739)来处理所有**netdev**的后端选项，即`-netdev tap,id=hostnet0,ifname=tap_for_l1`,如下所示
+可以看到，其会调用[**net_init_netdev()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1739)来处理所有**netdev**的后端选项，即 `-netdev tap,id=hostnet0,ifname=tap_for_l1`，如下所示
 
 ```c
 static int net_init_netdev(void *dummy, QemuOpts *opts, Error **errp)
@@ -1502,7 +1503,7 @@ out:
 }
 ```
 
-其核心逻辑在[**net_client_init1()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1279),会根据netdev类型调用对应的初始化回调函数,如下所示
+其核心逻辑在 [**net_client_init1()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1279)，会根据 netdev 的类型调用对应的初始化函数，如下所示
 
 ```c
 static int (* const net_client_init_fun[NET_CLIENT_DRIVER__MAX])(
@@ -1530,7 +1531,7 @@ static int net_client_init1(const Netdev *netdev, bool is_netdev, Error **errp)
     ...
 }
 ```
-在这里即调用[**net_init_tap()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L812)
+在这里即调用 [**net_init_tap()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L812)，其会针对每个网卡队列都调用 [**net_tap_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L663) 打开一个 tap 设备，再通过 [**net_init_tap_one()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L700) 将 tap 设备的文件描述符包装为 **TAPState**，等待后续前端进行关联
 
 ```c
 int net_init_tap(const Netdev *netdev, const char *name,
@@ -1559,7 +1560,6 @@ int net_init_tap(const Netdev *netdev, const char *name,
                          vhostfdname, vnet_hdr, fd, &err);
         ...
     }
-    
 
     return 0;
 }
@@ -1644,5 +1644,7 @@ static TAPState *net_tap_fd_init(NetClientState *peer,
     return s;
 }
 ```
+
+可以看到，[**net_tap_fd_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L411) 会调用[**qemu_new_net_client()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L291)创建 `NetClientState` 并将其挂入 `net_clients` 链表，随后通过 `DO_UPCAST` 将其包装为 `TAPState`。如上面的 backtrace 所示，此时 `peer` 为 NULL，即后端节点虽然已经就绪，但尚未与任何前端关联，这一关联要等到前端创建时解析 `netdev` 属性才会建立
 
 # 参考
