@@ -9,8 +9,6 @@ categories: ['虚拟化']
 
 在{% post_link virtio简介 %}中，我们简单介绍了 virtio 的整体思想。这里以 `virtio-net-pci` 为例，进一步介绍 Qemu 中 virtio 设备相关的实现细节。
 
-# 参数
-
 一般的设备往往由两部分组成：
 - **前端**：呈现给 **guest** 的模拟硬件，其行为必须与 guest 预期的真实硬件行为保持一致
 - **后端**：使用 **host** 资源处理来自前端的数据的对象，即 guest 中设备数据真正被处理的地方
@@ -24,15 +22,15 @@ categories: ['虚拟化']
 -netdev tap,id=hostnet0,ifname=tap_for_l1
 ```
 
-## 框架
+# 参数
 
 Qemu 借助 `hxtool` 与 `qapi-gen` 等自动化代码生成框架，让开发者仅需维护一份声明式文本，就能在构建期自动生成对应的 `.h`/`.c` 文件，从而避免手写大量强约束、极易出错的解析逻辑与样板代码。上面这些参数的解析正是建立在这两套框架之上。
 
-### hxtool
+## hxtool
 
 hxtool 负责处理 `.hx` 文件，主要用于维护 qemu 命令行选项与 hmp 命令的帮助信息：一方面把 `.hx` 转换成可供 C 代码包含的 `.def`/`.h`，另一方面把其中 `SRST`/`ERST` 之间的 rST 文本交给文档框架生成说明文档。
 
-#### 构建过程
+### 构建过程
 
 Qemu 在顶层 [meson.build](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/meson.build#L3271-L3289) 中为每个 `.hx` 文件注册了一个 `custom_target`，在构建期调用 `scripts/hxtool` 将其转换为对应的 `.def`/`.h` 文件，其规则如下。
 
@@ -90,7 +88,7 @@ DEF("version", 0, QEMU_OPTION_version,
 "-version        display version information and exit\n", QEMU_ARCH_ALL)
 ```
 
-#### 使用方式
+### 使用方式
 
 后续代码只要 `#include` 这份文件，并为 `DEF` 宏提供不同的实现即可完成复用：例如 [qemu_options[]](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L922) 数组需要选项名称、参数标志、枚举值与架构掩码等信息，那么按如下方式定义宏即可
 
@@ -118,11 +116,11 @@ static const QEMUOption qemu_options[] = {
 可见，同一份声明配合不同的宏定义，即可派生出用途完全不同的代码：既省去了大量样板代码，也避免了手工维护多份列表所导致的遗漏与不一致。
 
 
-### qapi-gen
+## qapi-gen
 
 qapi-gen 则要复杂得多：它基于 `.json` 格式的 schema 文件，生成 QAPI 对外暴露的结构化接口及其配套代码，其中就包括各类参数对象。
 
-#### 构建过程
+### 构建过程
 
 与 hxtool 类似，Qemu 在 [qapi/meson.build](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/meson.build) 中也注册了一个 `custom_target`，在构建期调用 `scripts/qapi-gen.py`，以 [qapi/qapi-schema.json](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/qapi-schema.json) 为输入生成对应的 `.h`/`.c` 文件，如下所示。
 
@@ -147,17 +145,13 @@ qapi_files = custom_target('shared QAPI source files',
 | `{'command':*}` | [scripts/qapi/commands.py](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/scripts/qapi/commands.py) 的 `gen*()` | `$(prefix)/qapi-commands*.h/.c` | 生成用于 qmp 命令的 `qmp_marshal*()` |
 | `{'event':*}` | [scripts/qapi/events.py](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/scripts/qapi/events.py) 的 `gen*()` | `$(prefix)/qapi-events*.h/.c` | 生成用于发送 event 的 `qapi_event*()` |
 
-#### 使用方式
+### 使用方式
 
 生成产物最终由 Qemu 代码 `#include` 并使用，按用途大致可以分为以下几类：
 
-##### 数据结构
+#### 数据结构
 
-这里以网卡后端所需的数据结构 **struct Netdev**（后文[后端](#后端)一节会详细分析）为例。
-
-###### struct Netdev
-
-Qemu 在 [qapi/net.json](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/net.json#L725-L760) 中按 schema 规则定义该数据结构，如下所示。
+这里以网卡后端所需的数据结构 **struct Netdev**（后文[后端](#后端)一节会详细分析）为例。Qemu 在 [qapi/net.json](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/net.json#L725-L760) 中按 schema 规则定义该数据结构，如下所示。
 
 ```json
 ##
@@ -236,7 +230,7 @@ struct Netdev {
 
 此后 Qemu 代码只要包含该头文件，就可以直接使用这些数据结构。
 
-###### visitor
+#### visitor
 
 在 Qemu 中，QMP 命令参数、命令行参数、数据结构的深拷贝与释放等场景，都需要遍历并读写一个 QAPI 数据结构。若为每种结构、每种用途各写一遍，会产生大量重复代码。
 
@@ -726,7 +720,7 @@ opts_end_struct(Visitor *v, void **obj)
 }
 ```
 
-##### qmp
+#### qmp
 
 除了数据结构之外，qapi 的 `*.json` 中还会用 `{'command':*}` 规则定义 QMP 命令。这里仍以网卡后端为例：Qemu 在 [qapi/net.json](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/net.json#L56) 中定义了 `netdev_add` 命令，其参数正是上一节的 **struct Netdev**，如下所示
 
@@ -836,7 +830,7 @@ monitor_set_cur(qemu_coroutine_self(), NULL);
 
 至此，一条 QMP 命令的完整链路就已经清晰了：JSON 请求 → `qmp_dispatch()` 查表 → `qmp_marshal_netdev_add()` 反序列化 → `qmp_netdev_add()` 实际处理。
 
-##### event
+#### event
 
 与 qmp 命令相对，qapi 的 `*.json` 中还会用 `{'event':*}` 规则定义由 Qemu 主动上报的事件。这里仍以网卡后端为例：Qemu 在 [qapi/net.json](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/net.json#L991) 中定义了 **NETDEV_STREAM_CONNECTED** 事件，如下所示
 
@@ -906,7 +900,7 @@ void qapi_event_send_netdev_stream_connected(const char *netdev_id, SocketAddres
 
 可以看到，它的数据流向与 qmp 恰好相反：先创建 output visitor，把装箱参数 **q_obj_NETDEV_STREAM_CONNECTED_arg** 序列化成 **QObject**；再用 [**qmp_event_build_dict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qapi/qmp-event.c#L36) 造出event的骨架 **QDict**，把序列化结果挂到它的 `data` 键上；最后调用 [**qapi_event_emit()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/monitor/monitor.c#L415) 发送。因此上报一个事件时，Qemu 代码只需要调用生成的 `qapi_event_send_*()` 函数，事件对象的组装与发送逻辑同样由 qapi-gen 自动生成。
 
-## 数据结构
+# 数据结构
 
 `-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1` 在 Qemu 内部对应三组数据结构：
 
@@ -916,9 +910,9 @@ void qapi_event_send_netdev_stream_connected(const char *netdev_id, SocketAddres
 
 前后端之间并不存在直接的成员指针：两者都只认识 `NetClientState`，先通过 `nc->peer` 找到对端节点，再通过 `nc->info` 调用对端的行为回调。这是理解后文所有代码的前提。
 
-### 公共抽象
+## 公共抽象
 
-#### struct NetClientState
+### struct NetClientState
 
 前端有 `VirtIONet`，后端有 `TAPState`，两者的类型完全不同、也不能直接互操作。qemu 的做法是把每一个参与数据收发的节点抽象为 [**struct NetClientState**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/net/net.h#L103)，前端与后端各持有一个并互为 peer：
 
@@ -952,7 +946,7 @@ struct NetClientState {
 - `incoming_queue`：本节点的接收暂存队列：发送方优先把数据同步投递给对端 `NetClientInfo` 的收包回调，对端暂时收不下时才暂存到队列中，待其就绪后再重新投递
 - `next`：链表指针，所有 `NetClientState` 都通过它挂入全局的 [**net_clients**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L66) 队列，后续前端正是借助这一链表按 `id` 查找其后端
 
-#### struct NetClientInfo
+### struct NetClientInfo
 
 [**struct NetClientInfo**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/net/net.h#L73) 是一张行为函数表（本质是函数指针集合，作用与 C++ 的虚表类似），描述该节点的能力：
 
@@ -990,7 +984,7 @@ typedef struct NetClientInfo {
 
 其中最重要的是收包方向的两个回调 **receive**/**receive_iov**，前后端正是靠它们完成数据面的互通：guest 发包时，前端节点通过 `nc->peer` 找到后端节点，调用后端 `info->receive_iov`，把报文交给后端处理；反过来，host 侧有报文到达时，后端节点同样通过 `peer` 调用前端 `info->receive`，把报文送进 guest。
 
-#### struct NetQueue
+### struct NetQueue
 
 [**struct NetQueue**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/queue.c#L52) 是节点的接收暂存队列，如下所示：
 
@@ -1132,9 +1126,9 @@ struct NetQueue {
 
 可以看到，前后端注册的 `deliver` 回调都是 [**qemu_deliver_packet_iov()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L817)：其会选择接收节点 `NetClientInfo` 的 `receive_iov` 或 `receive` 完成真正的接收，进而把报文交到 guest 或 host。前端与后端各自收包路径的调用栈，在下文分别展开
 
-### 前端
+## 前端
 
-#### struct VirtIONetPCI
+### struct VirtIONetPCI
 
 virtio 前端通常由“PCI 外壳 + virtio 设备”两层拼成，`virtio-net-pci` 也不例外。它的类型信息由 [**virtio_net_pci_info**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L93) 描述:
 
@@ -1160,7 +1154,7 @@ struct VirtIONetPCI {
 - **parent_obj（struct VirtIOPCIProxy）**：virtio 传输层（transport）的 PCI 实现，把 virtio 的通用配置、通知等寄存器映射成 PCI 的 BAR，guest 中的 virtio-net-pci 驱动正是通过这些 BAR 与设备交互
 - **vdev（struct VirtIONet）**：真正的 virtio 网卡设备，管理收发 vq、MAC、多队列等设备语义，数据面的收发包最终由它交给网卡后端
 
-#### struct VirtIOPCIProxy
+### struct VirtIOPCIProxy
 
 [**struct VirtIOPCIProxy**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/hw/virtio/virtio-pci.h#L134) 结构如下所示
 
@@ -1213,7 +1207,7 @@ struct VirtIOPCIProxy {
 - `nvectors`/`vector_irqfd`：MSI-X 中断向量与 virtqueue 之间的映射
 - `bus`：内嵌的 **VirtioBusState**。[**virtio_net_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L49) 正是通过 `qdev_realize(vdev, BUS(&vpci_dev->bus), ...)` 把内嵌的 `VirtIONet` 挂上这条总线，"PCI 外壳 + virtio 设备"就此组合完成
 
-#### struct VirtIONet
+### struct VirtIONet
 
 而[**struct VirtIONet**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/hw/virtio/virtio-net.h#L166)结构如下所示：
 
@@ -1345,7 +1339,7 @@ static NetClientInfo net_virtio_info = {
 //#22 0x000055555584b661 in _start ()
 ```
 
-### 后端
+## 后端
 
 qemu 会用 **TAPState** 来表示 tap 后端，从而将 host 上的 tun/tap 字符设备包装成一个 **struct NetClientState** 节点。具体的，[**struct TAPState**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L50) 如下所示
 
@@ -1427,11 +1421,11 @@ static NetClientInfo net_tap_info = {
 //#21 0x000055555584b661 in _start ()
 ```
 
-## 启动过程
+# 启动过程
 
 这里详细介绍一下 `-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1` 这组命令行参数对应网卡的启动过程
 
-### 创建后端
+## 创建后端
 
 由于前端依赖于后端，所以后端往往先于前端构建。qemu 会在 [**qemu_create_late_backends()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2005) 中创建网卡等设备后端，其中调用 [**net_init_clients()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1848) 完成网卡后端的创建，如下所示
 
@@ -1646,5 +1640,199 @@ static TAPState *net_tap_fd_init(NetClientState *peer,
 ```
 
 可以看到，[**net_tap_fd_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L411) 会调用[**qemu_new_net_client()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L291)创建 `NetClientState` 并将其挂入 `net_clients` 链表，随后通过 `DO_UPCAST` 将其包装为 `TAPState`。如上面的 backtrace 所示，此时 `peer` 为 NULL，即后端节点虽然已经就绪，但尚未与任何前端关联，这一关联要等到前端创建时解析 `netdev` 属性才会建立
+
+## 创建前端
+
+qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2620) 中初始化前端设备，即处理 `-device virtio-net-pci,...` 选项。
+
+具体的，其先通过 [**qemu_opts_foreach()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/util/qemu-option.c#L1125) 遍历 device 选项组，对每个选项调用 [**device_init_func()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L1196)，后者调用 [**qdev_device_add()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L732) 将 **QemuOpts** 转换为 **QDict** 参数字典，随后进入 [**qdev_device_add_from_qdict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L618)。该函数从 **QDict** 中取出 **driver** 字段的值 `virtio-net-pci`，再调用 [**qdev_new()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L148) 在 QOM 类型系统中查找到该类型并完成实例化。
+
+而 qemu 在 main() 之前就已经注册了 **virtio-net-pci** 的类型信息，如下所示：
+
+```c
+#define TYPE_VIRTIO_NET_PCI "virtio-net-pci-base"
+
+static const VirtioPCIDeviceTypeInfo virtio_net_pci_info = {
+    .base_name             = TYPE_VIRTIO_NET_PCI,
+    .generic_name          = "virtio-net-pci",
+    .transitional_name     = "virtio-net-pci-transitional",
+    .non_transitional_name = "virtio-net-pci-non-transitional",
+    .instance_size = sizeof(VirtIONetPCI),
+    .instance_init = virtio_net_pci_instance_init,
+    .class_init    = virtio_net_pci_class_init,
+};
+
+void virtio_pci_types_register(const VirtioPCIDeviceTypeInfo *t)
+{
+    char *base_name = NULL;
+    TypeInfo base_type_info = {
+        .name          = t->base_name,
+        .parent        = t->parent ? t->parent : TYPE_VIRTIO_PCI,
+        .instance_size = t->instance_size,
+        .instance_init = t->instance_init,
+        .instance_finalize = t->instance_finalize,
+        .class_size    = t->class_size,
+        .abstract      = true,
+        .interfaces    = t->interfaces,
+    };
+    TypeInfo generic_type_info = {
+        .name = t->generic_name,
+        .parent = base_type_info.name,
+        .class_init = virtio_pci_generic_class_init,
+        .interfaces = (InterfaceInfo[]) {
+            { INTERFACE_PCIE_DEVICE },
+            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+            { }
+        },
+    };
+
+    ...
+    base_type_info.class_init = virtio_pci_base_class_init;
+    base_type_info.class_data = (void *)t;
+    ...
+    type_register(&base_type_info);
+    if (generic_type_info.name) {
+        type_register(&generic_type_info);
+    }
+}
+```
+
+可以看到，该函数会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和generic 类型 **virtio-net-pci**
+
+当 qdev_new() 实例化 **virtio-net-pci** 对象时，QOM 的 [**object_init_with_type()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L422) 会沿着继承链自顶向下递归，对继承链 virtio-net-pci → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT** 上每一个 instance_init 非空的类型调用其初始化函数。这里 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET_PCI** 的 instance_init 非空，因此实际会先后调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 和 [**virtio_net_pci_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L83)，如下所示
+
+```c
+//#0  device_initfn (obj=0x555557d608f0) at ../hw/core/qdev.c:654
+//#1  0x0000555555d9e754 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eef8e0) at ../qom/object.c:429
+//#2  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eb3ff0) at ../qom/object.c:425
+//#3  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556ec1960) at ../qom/object.c:425
+//#4  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec530) at ../qom/object.c:425
+//#5  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec6f0) at ../qom/object.c:425
+//#6  0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d608f0, 
+//    size=0xa970, type=0x555556eec6f0) at ../qom/object.c:571
+//#7  0x0000555555d9f4cf in object_new_with_type (type=0x555556eec6f0)
+//    at ../qom/object.c:791
+//#8  0x0000555555d9f533 in object_new (typename=0x555557d60370 "virtio-net-pci")
+//    at ../qom/object.c:806
+//#9  0x0000555555d9704f in qdev_new (name=0x555557d60370 "virtio-net-pci")
+//    at ../hw/core/qdev.c:166
+//#10 0x0000555555b26b33 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=0x0, errp=0x7fffffffd4c0) at ../system/qdev-monitor.c:681
+//#11 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#12 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#13 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#14 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#15 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#16 0x0000555555b377ea in qemu_init (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/vl.c:3739
+//#17 0x0000555555d92c58 in main (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/main.c:47
+//#18 0x00007ffff7b62ca8 in __libc_start_call_main (
+//    main=main@entry=0x555555d92c38 <main>, argc=argc@entry=0x26, 
+//    argv=argv@entry=0x7fffffffd968)
+//    at ../sysdeps/nptl/libc_start_call_main.h:58
+//#19 0x00007ffff7b62d65 in __libc_start_main_impl (main=0x555555d92c38 <main>, 
+//    argc=0x26, argv=0x7fffffffd968, init=<optimized out>, 
+//    fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffffffd958)
+//    at ../csu/libc-start.c:360
+//#20 0x000055555584b661 in _start ()
+static void device_initfn(Object *obj)
+{
+    DeviceState *dev = DEVICE(obj);
+
+    if (phase_check(PHASE_MACHINE_READY)) {
+        dev->hotplugged = 1;
+        qdev_hot_added = true;
+    }
+
+    dev->instance_id_alias = -1;
+    dev->realized = false;
+    dev->allow_unplug_during_migration = false;
+
+    QLIST_INIT(&dev->gpios);
+    QLIST_INIT(&dev->clocks);
+}
+
+//#0  virtio_net_pci_instance_init (obj=0x555557d608f0)
+//    at ../hw/virtio/virtio-net-pci.c:85
+//#1  0x0000555555d9e754 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec530) at ../qom/object.c:429
+//#2  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec6f0) at ../qom/object.c:425
+//#3  0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d608f0, 
+//    size=0xa970, type=0x555556eec6f0) at ../qom/object.c:571
+//#4  0x0000555555d9f4cf in object_new_with_type (type=0x555556eec6f0)
+//    at ../qom/object.c:791
+//#5  0x0000555555d9f533 in object_new (typename=0x555557d60370 "virtio-net-pci")
+//    at ../qom/object.c:806
+//#6  0x0000555555d9704f in qdev_new (name=0x555557d60370 "virtio-net-pci")
+//    at ../hw/core/qdev.c:166
+//#7  0x0000555555b26b33 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=0x0, errp=0x7fffffffd4c0) at ../system/qdev-monitor.c:681
+//#8  0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#9  0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#10 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#11 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#12 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#13 0x0000555555b377ea in qemu_init (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/vl.c:3739
+//#14 0x0000555555d92c58 in main (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/main.c:47
+//#15 0x00007ffff7b62ca8 in __libc_start_call_main (
+//    main=main@entry=0x555555d92c38 <main>, argc=argc@entry=0x26, 
+//    argv=argv@entry=0x7fffffffd968)
+//    at ../sysdeps/nptl/libc_start_call_main.h:58
+//#16 0x00007ffff7b62d65 in __libc_start_main_impl (main=0x555555d92c38 <main>, 
+//    argc=0x26, argv=0x7fffffffd968, init=<optimized out>, 
+//    fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffffffd958)
+//    at ../csu/libc-start.c:360
+//#17 0x000055555584b661 in _start ()
+static void virtio_net_pci_instance_init(Object *obj)
+{
+    VirtIONetPCI *dev = VIRTIO_NET_PCI(obj);
+
+    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
+                                TYPE_VIRTIO_NET);
+    object_property_add_alias(obj, "bootindex", OBJECT(&dev->vdev),
+                              "bootindex");
+}
+
+void virtio_instance_init_common(Object *proxy_obj, void *data,
+                                 size_t vdev_size, const char *vdev_name)
+{
+    DeviceState *vdev = data;
+
+    object_initialize_child_with_props(proxy_obj, "virtio-backend", vdev,
+                                       vdev_size, vdev_name, &error_abort,
+                                       NULL);
+    qdev_alias_all_properties(vdev, proxy_obj);
+}
+```
+
+可以看到，几个 object_init_with_type() 帧自下而上正好对应继承链上 virtio-net-pci → virtio-net-pci-base → virtio-pci → pci-device → device 的逐层展开，并在 **TYPE_DEVICE** 层调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 初始化 DeviceState 的通用字段。
+
+而回到 virtio-net-pci-base 层时调用 **virtio_net_pci_instance_init()** 把真正承载网卡语义的 **VirtIONet** 设备组织进 PCI 代理：一方面通过 [**object_initialize_child_with_props()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L598) 将嵌入在 VirtIONetPCI 中的 dev->vdev 以 "virtio-backend" 之名初始化为代理对象的子设备，另一方面通过 [**qdev_alias_all_properties()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev-properties.c#L1076) 把 VirtIONet 的所有属性别名到代理对象上。如此一来，`-device virtio-net-pci,netdev=hostnet0` 中的 **netdev** 等参数就可以直接作用于内部的 VirtIONet 设备，其与后端 NetClientState 的 peer 关联也是在随后的属性解析中建立的
+
+有意思的是，子设备的名字虽然叫 "virtio-backend"，但它在网络拓扑上却是前端节点：这个名字是站在 PCI 传输层代理（VirtIOPCIProxy）的视角取的——对传输层而言，承载设备语义的 VirtIONet 是其"后端"实现
+
+
+## 实例化设备
 
 # 参考
