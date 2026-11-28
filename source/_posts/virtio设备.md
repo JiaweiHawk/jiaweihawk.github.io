@@ -1425,9 +1425,9 @@ static NetClientInfo net_tap_info = {
 
 这里详细介绍一下 `-device virtio-net-pci,netdev=hostnet0 -netdev tap,id=hostnet0,ifname=tap_for_l1` 这组命令行参数对应网卡的启动过程
 
-## 创建后端
+## 初始化后端
 
-由于前端依赖于后端，所以后端往往先于前端构建。qemu 会在 [**qemu_create_late_backends()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2005) 中创建网卡等设备后端，其中调用 [**net_init_clients()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1848) 完成网卡后端的创建，如下所示
+由于前端依赖于后端，所以后端往往先于前端构建。qemu 会在 [**qemu_create_late_backends()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2005) 中初始化网卡等设备后端，其中调用 [**net_init_clients()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1848) 完成网卡后端的初始化，如下所示
 
 ```c
 //#0  net_init_clients () at ../net/net.c:1851
@@ -1465,7 +1465,7 @@ void net_init_clients(void)
 }
 ```
 
-可以看到，其会调用[**net_init_netdev()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1739)来处理所有**netdev**的后端选项，即 `-netdev tap,id=hostnet0,ifname=tap_for_l1`，如下所示
+可以看到，其会调用 [**net_init_netdev()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L1739) 处理 **netdev** 选项组中的每个后端选项，本例即 `-netdev tap,id=hostnet0,ifname=tap_for_l1`，如下所示
 
 ```c
 static int net_init_netdev(void *dummy, QemuOpts *opts, Error **errp)
@@ -1641,13 +1641,19 @@ static TAPState *net_tap_fd_init(NetClientState *peer,
 
 可以看到，[**net_tap_fd_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/tap.c#L411) 会调用[**qemu_new_net_client()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L291)创建 `NetClientState` 并将其挂入 `net_clients` 链表，随后通过 `DO_UPCAST` 将其包装为 `TAPState`。如上面的 backtrace 所示，此时 `peer` 为 NULL，即后端节点虽然已经就绪，但尚未与任何前端关联，这一关联要等到前端创建时解析 `netdev` 属性才会建立
 
-## 创建前端
+## 初始化前端
 
-qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2620) 中初始化前端设备，即处理 `-device virtio-net-pci,...` 选项。
+qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L2620) 中初始化前端设备，即处理 `-device virtio-net-pci,netdev=hostnet0` 这样的选项。
 
-具体的，其先通过 [**qemu_opts_foreach()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/util/qemu-option.c#L1125) 遍历 device 选项组，对每个选项调用 [**device_init_func()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L1196)，后者调用 [**qdev_device_add()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L732) 将 **QemuOpts** 转换为 **QDict** 参数字典，随后进入 [**qdev_device_add_from_qdict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L618)。该函数从 **QDict** 中取出 **driver** 字段的值 `virtio-net-pci`，再调用 [**qdev_new()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L148) 在 QOM 类型系统中查找到该类型并完成实例化。
+具体的，其先通过 [**qemu_opts_foreach()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/util/qemu-option.c#L1125) 遍历 device 选项组，对每个选项调用 [**device_init_func()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/vl.c#L1196)，后者调用 [**qdev_device_add()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L732) 将 **QemuOpts** 转换为 **QDict** 参数字典，随后进入 [**qdev_device_add_from_qdict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L618)。
 
-而 qemu 在 main() 之前就已经注册了 **virtio-net-pci** 的类型信息，如下所示：
+**qdev_device_add_from_qdict()** 一口气完成了前端的三个阶段，可以对照后文一起看：
+
+1. **初始化对象**：按 `driver` 字段的值 `virtio-net-pci` 调用 [**qdev_new()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L148) 创建 QOM 对象。此时只完成了对象本身的初始化（DeviceState 通用字段 + 内嵌 vdev），还没有任何 virtqueue，也没有与后端发生联系，正是本节要讲的内容
+2. **设置属性**：继续解析 `netdev=hostnet0` 等剩余参数，把后端节点记录进 VirtIONet 的 `nic_conf.peers`，见[关联前后端](#关联前后端)
+3. **实例化设备**：真正创建 virtqueue 与前端 `NetClientState`，并与后端节点互设 `peer`，见[实例化设备](#实例化设备)
+
+而 qemu 在 main() 之前就已通过 `type_init()` 注册了 **virtio-net-pci** 的类型信息，如下所示：
 
 ```c
 #define TYPE_VIRTIO_NET_PCI "virtio-net-pci-base"
@@ -1697,9 +1703,9 @@ void virtio_pci_types_register(const VirtioPCIDeviceTypeInfo *t)
 }
 ```
 
-可以看到，该函数会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和generic 类型 **virtio-net-pci**
+可以看到，该函数会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和generic 类型 **virtio-net-pci** 等
 
-当 qdev_new() 实例化 **virtio-net-pci** 对象时，QOM 的 [**object_init_with_type()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L422) 会沿着继承链自顶向下递归，对继承链 virtio-net-pci → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT** 上每一个 instance_init 非空的类型调用其初始化函数。这里 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET_PCI** 的 instance_init 非空，因此实际会先后调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 和 [**virtio_net_pci_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L83)，如下所示
+当 qdev_new() 初始化 **virtio-net-pci** 对象时，QOM 的 [**object_init_with_type()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L422) 会沿继承链 **virtio-net-pci** → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT** 逐层递归到基类，再在返回途中调用各层的 instance_init，因此执行顺序与继承方向相反，基类在前、派生类在后。这条链上只有 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET_PCI** 的 instance_init 非空，于是实际会先后调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 和 [**virtio_net_pci_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L83)，如下所示
 
 ```c
 //#0  device_initfn (obj=0x555557d608f0) at ../hw/core/qdev.c:654
@@ -1764,6 +1770,7 @@ static void device_initfn(Object *obj)
     QLIST_INIT(&dev->clocks);
 }
 
+
 //#0  virtio_net_pci_instance_init (obj=0x555557d608f0)
 //    at ../hw/virtio/virtio-net-pci.c:85
 //#1  0x0000555555d9e754 in object_init_with_type (obj=0x555557d608f0, 
@@ -1826,12 +1833,216 @@ void virtio_instance_init_common(Object *proxy_obj, void *data,
 }
 ```
 
-可以看到，几个 object_init_with_type() 帧自下而上正好对应继承链上 virtio-net-pci → virtio-net-pci-base → virtio-pci → pci-device → device 的逐层展开，并在 **TYPE_DEVICE** 层调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 初始化 DeviceState 的通用字段。
+可以看到，几条 `object_init_with_type()` 帧正好勾勒出继承链的展开过程：从内到外依次对应 `device` → `pci-device` → `virtio-pci` → `virtio-net-pci-base` → `virtio-net-pci`。而 instance_init 按相反方向执行：**TYPE_DEVICE** 层调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 初始化 DeviceState 的通用字段。
 
-而回到 virtio-net-pci-base 层时调用 **virtio_net_pci_instance_init()** 把真正承载网卡语义的 **VirtIONet** 设备组织进 PCI 代理：一方面通过 [**object_initialize_child_with_props()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L598) 将嵌入在 VirtIONetPCI 中的 dev->vdev 以 "virtio-backend" 之名初始化为代理对象的子设备，另一方面通过 [**qdev_alias_all_properties()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev-properties.c#L1076) 把 VirtIONet 的所有属性别名到代理对象上。如此一来，`-device virtio-net-pci,netdev=hostnet0` 中的 **netdev** 等参数就可以直接作用于内部的 VirtIONet 设备，其与后端 NetClientState 的 peer 关联也是在随后的属性解析中建立的
+而回到 **virtio-net-pci-base** 层，则调用 [**virtio_net_pci_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L83)，把真正承载网卡语义的 **VirtIONet** 组织进 PCI 代理：一方面通过 [**virtio_instance_init_common()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L3206) 调用 [**object_initialize_child_with_props()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L598)，把内嵌的 `dev->vdev` 以 **TYPE_VIRTIO_NET** 类型、`virtio-backend` 之名初始化为代理对象的子设备；另一方面通过 [**qdev_alias_all_properties()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev-properties.c#L1076) 遍历 vdev 的属性表，把代理对象上尚不存在的属性逐个建为 alias。这样一来，`-device virtio-net-pci,netdev=hostnet0` 中的 `netdev` 等参数就可以直接作用到内部的 VirtIONet 设备上，而它与后端 `NetClientState` 的 peer 关联则留待随后的属性解析阶段建立
 
-有意思的是，子设备的名字虽然叫 "virtio-backend"，但它在网络拓扑上却是前端节点：这个名字是站在 PCI 传输层代理（VirtIOPCIProxy）的视角取的——对传输层而言，承载设备语义的 VirtIONet 是其"后端"实现
+有意思的是，子设备的名字虽然叫 "virtio-backend"，但它在网络拓扑上却是前端节点：这个名字是站在 PCI 传输层代理（VirtIOPCIProxy）的视角取的——对传输层而言，承载设备语义的 VirtIONet 是其"后端"实现。
 
+至此前端对象已初始化完成，但它还只是个"空壳"：vdev 的 `nic_conf.peers` 仍是空的，也没有任何 virtqueue。接下来才轮到属性解析，把 `netdev=hostnet0` 真正落到实处。
+
+## 关联前后端
+
+前端对象初始化完成后，[**qdev_device_add_from_qdict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L618) 会复制一份参数字典，并去掉 `driver`、`bus`、`id` 这三个此前已分别用于查找类型、查找总线和注册 id 的字段，再把剩余参数（这里只有 `netdev=hostnet0`）交给 [**object_set_properties_from_keyval()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object_interfaces.c#L64) 逐个设置，如下所示
+
+```c
+DeviceState *qdev_device_add_from_qdict(const QDict *opts,
+                                        bool from_json, Error **errp)
+{
+    ...
+    /* create device */
+    dev = qdev_new(driver);
+    ...
+    /* set properties */
+    dev->opts = qdict_clone_shallow(opts);
+    qdict_del(dev->opts, "driver");
+    qdict_del(dev->opts, "bus");
+    qdict_del(dev->opts, "id");
+
+    object_set_properties_from_keyval(&dev->parent_obj, dev->opts, from_json,
+                                      errp);
+    ...
+}
+
+void object_set_properties_from_keyval(Object *obj, const QDict *qdict,
+                                       bool from_json, Error **errp)
+{
+    Visitor *v;
+    if (from_json) {
+        v = qobject_input_visitor_new(QOBJECT(qdict));
+    } else {
+        v = qobject_input_visitor_new_keyval(QOBJECT(qdict));
+    }
+    object_set_properties_from_qdict(obj, qdict, v, errp);
+    visit_free(v);
+}
+
+static void object_set_properties_from_qdict(Object *obj, const QDict *qdict,
+                                             Visitor *v, Error **errp)
+{
+    const QDictEntry *e;
+
+    if (!visit_start_struct(v, NULL, NULL, 0, errp)) {
+        return;
+    }
+    for (e = qdict_first(qdict); e; e = qdict_next(qdict, e)) {
+        if (!object_property_set(obj, e->key, v, errp)) {
+            goto out;
+        }
+    }
+    visit_check_struct(v, errp);
+out:
+    visit_end_struct(v, NULL);
+}
+
+bool object_property_set(Object *obj, const char *name, Visitor *v,
+                         Error **errp)
+{
+    ERRP_GUARD();
+    ObjectProperty *prop = object_property_find_err(obj, name, errp);
+
+    if (prop == NULL) {
+        return false;
+    }
+
+    if (!prop->set) {
+        error_setg(errp, "Property '%s.%s' is not writable",
+                   object_get_typename(obj), name);
+        return false;
+    }
+    prop->set(obj, v, name, prop->opaque, errp);
+    return !*errp;
+}
+```
+
+可以看到，其会根据命令行参数，依次调用相关参数的 **set()** 回调函数。不过 **netdev** 这个名字并不属于 **VirtIONetPCI**，而是属于内嵌的 **VirtIONet**：它定义在 VirtIONet 的类属性表里，上一节[初始化前端](#初始化前端)时 qdev_alias_all_properties() 已经把它别名到了 PCI 代理对象上。所以这里 `object_property_set()` 命中的是一个 alias 属性，调用会先转到 vdev 上，再由 vdev 的字段属性处理。
+
+先看 **netdev** 属性的来历：virtio_net_class_init() 用 device_class_set_props() 注册属性表，其中 `DEFINE_NIC_PROPERTIES(VirtIONet, nic_conf)` 展开出 `mac` 与 `netdev` 两项，`netdev` 对应 **VirtIONet** 的 `nic_conf.peers` 成员，类型为 **NICPeers**，属性描述符为 `qdev_prop_netdev`：
+
+```c
+#define DEFINE_PROP(_name, _state, _field, _prop, _type, ...) {  \
+        .name      = (_name),                                    \
+        .info      = &(_prop),                                   \
+        .offset    = offsetof(_state, _field)                    \
+            + type_check(_type, typeof_field(_state, _field)),   \
+        __VA_ARGS__                                              \
+        }
+
+const PropertyInfo qdev_prop_netdev = {
+    .name  = "str",
+    .description = "ID of a netdev to use as a backend",
+    .get   = get_netdev,
+    .set   = set_netdev,
+};
+
+#define DEFINE_PROP_NETDEV(_n, _s, _f)             \
+    DEFINE_PROP(_n, _s, _f, qdev_prop_netdev, NICPeers)
+
+#define DEFINE_NIC_PROPERTIES(_state, _conf)                            \
+    DEFINE_PROP_MACADDR("mac",   _state, _conf.macaddr),                \
+    DEFINE_PROP_NETDEV("netdev", _state, _conf.peers)
+
+static Property virtio_net_properties[] = {
+    ...
+    DEFINE_NIC_PROPERTIES(VirtIONet, nic_conf),
+    ...
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static void virtio_net_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
+
+    device_class_set_props(dc, virtio_net_properties);
+    ...
+}
+
+typedef struct NICPeers {
+    NetClientState *ncs[MAX_QUEUE_NUM];
+    int32_t queues;
+} NICPeers;
+```
+
+由于`nic_conf.peers` 就是 **NICPeers** 类型，因此设置属性时最终读写落在 VirtIONet 结构体中的这一小块内存上，调用栈如下所示
+
+```c
+//#0  set_netdev (obj=0x555557d68de0, v=0x5555571385a0, 
+//    name=0x555557d6c100 "netdev", 
+//    opaque=0x555556da1e68 <virtio_net_properties+2376>, errp=0x7fffffffd4c0)
+//    at ../hw/core/qdev-properties-system.c:394
+//#1  0x0000555555d93e67 in field_prop_set (obj=0x555557d68de0, 
+//    v=0x5555571385a0, name=0x555557d6c100 "netdev", 
+//    opaque=0x555556da1e68 <virtio_net_properties+2376>, errp=0x7fffffffd4c0)
+//    at ../hw/core/qdev-properties.c:88
+//#2  0x0000555555da0e6f in object_property_set (obj=0x555557d68de0, 
+//    name=0x555557d6c100 "netdev", v=0x5555571385a0, errp=0x7fffffffd4c0)
+//    at ../qom/object.c:1472
+//#3  0x0000555555da4034 in property_set_alias (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x555557d6ed40 "netdev", opaque=0x555557d6c0e0, 
+//    errp=0x7fffffffd4c0) at ../qom/object.c:2799
+//#4  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x555557d6ed40 "netdev", v=0x55555710fb60, errp=0x7fffffffd4c0)
+//    at ../qom/object.c:1472
+//#5  0x0000555555da476b in object_set_properties_from_qdict (
+//    obj=0x555557d608f0, qdict=0x555557d6ee00, v=0x55555710fb60, 
+//    errp=0x7fffffffd4c0) at ../qom/object_interfaces.c:55
+//#6  0x0000555555da4866 in object_set_properties_from_keyval (
+//    obj=0x555557d608f0, qdict=0x555557d6ee00, from_json=0x0, 
+//    errp=0x7fffffffd4c0) at ../qom/object_interfaces.c:73
+//#7  0x0000555555b26c7d in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=0x0, errp=0x7fffffffd4c0) at ../system/qdev-monitor.c:712
+//#8  0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#9  0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#10 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#11 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#12 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#13 0x0000555555b377ea in qemu_init (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/vl.c:3739
+//#14 0x0000555555d92c58 in main (argc=0x26, argv=0x7fffffffd968)
+//    at ../system/main.c:47
+//#15 0x00007ffff7b62ca8 in __libc_start_call_main (
+//    main=main@entry=0x555555d92c38 <main>, argc=argc@entry=0x26, 
+//    argv=argv@entry=0x7fffffffd968)
+//    at ../sysdeps/nptl/libc_start_call_main.h:58
+//#16 0x00007ffff7b62d65 in __libc_start_main_impl (main=0x555555d92c38 <main>, 
+//    argc=0x26, argv=0x7fffffffd968, init=<optimized out>, 
+//    fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffffffd958)
+//    at ../csu/libc-start.c:360
+//#17 0x000055555584b661 in _start ()
+static void set_netdev(Object *obj, Visitor *v, const char *name,
+                       void *opaque, Error **errp)
+{
+    Property *prop = opaque;
+    NICPeers *peers_ptr = object_field_prop_ptr(obj, prop);
+    NetClientState **ncs = peers_ptr->ncs;
+    ...
+    queues = qemu_find_net_clients_except(str, peers,
+                                          NET_CLIENT_DRIVER_NIC,
+                                          MAX_QUEUE_NUM);
+    ...
+    for (i = 0; i < queues; i++) {
+        ...
+        ncs[i] = peers[i];
+        ncs[i]->queue_index = i;
+    }
+
+    peers_ptr->queues = queues;
+    ...
+}
+```
+
+从栈上可以看到，`object_set_properties_from_qdict()` 对 PCI 代理对象调用 `object_property_set(proxy, "netdev", v, errp)`，属性查找命中的是 alias 属性，于是进入 [**property_set_alias()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L2793)，取出别名记录的目标对象与目标属性名（即 `vdev` 与 `"netdev"`），再以 `object_property_set(vdev, "netdev", alias_v, errp)` 转发。`alias_v` 是由 `visitor_forward_field()` 包装出的转发 Visitor，因此 vdev 侧的 set 回调读到的仍是同样的字符串，最终落到 [**set_netdev()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev-properties-system.c#L391)。
+
+而 **set_netdev()** 则根据 `netdev` 参数的值调用 [**qemu_find_net_clients_except()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L918)，在全局 `net_clients` 链表中按名字找出所有类型不是 `NET_CLIENT_DRIVER_NIC` 的同名节点（多队列 tap 会对应多个同名 `NetClientState`，队列数即由此得到），再把这些节点的指针依次写入 `peers_ptr->ncs[]`，并记录 `queue_index` 与 `queues`。
+
+需要强调的是：**这一步只是"登记"，还没有把两端真正连起来**。`set_netdev()` 只保存后端的 `NetClientState` 指针，并要求这些后端节点的 `peer` 尚为 NULL；前端自己的 `NetClientState` 要到 realize 阶段才会创建，届时才与后端互设 `peer`。
 
 ## 实例化设备
 
