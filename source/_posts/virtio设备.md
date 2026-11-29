@@ -2046,4 +2046,246 @@ static void set_netdev(Object *obj, Visitor *v, const char *name,
 
 ## 实例化设备
 
-# 参考
+正如前面所说，[**qdev_device_add_from_qdict()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/system/qdev-monitor.c#L618) 在设置完设备属性后，会调用 [**qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L280) 对设备进行实例化：
+
+```c
+bool qdev_realize(DeviceState *dev, BusState *bus, Error **errp)
+{
+    assert(!dev->realized && !dev->parent_bus);
+
+    if (bus) {
+        if (!qdev_set_parent_bus(dev, bus, errp)) {
+            return false;
+        }
+    } else {
+        assert(!DEVICE_GET_CLASS(dev)->bus_type);
+    }
+
+    return object_property_set_bool(OBJECT(dev), "realized", true, errp);
+}
+```
+
+它只做两件事：若指定了父总线，先通过 [**qdev_set_parent_bus()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L109) 把设备挂上去；然后把 QOM 属性 `realized` 置为 `true`。真正的实例化逻辑挂在这个属性上，由 **TYPE_DEVICE** 的 class_init 注册：
+
+```c
+static const TypeInfo device_type_info = {
+    .name = TYPE_DEVICE,
+    ...
+    .class_init = device_class_init,
+    ...
+};
+
+static void device_class_init(ObjectClass *class, void *data)
+{
+    ...
+    object_class_property_add_bool(class, "realized",
+                                   device_get_realized, device_set_realized);
+    ...
+}
+```
+
+也就是说，最终的实例化工作由 [**device_set_realized()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L470) 完成，其主体逻辑如下：
+
+```c
+static void device_set_realized(Object *obj, bool value, Error **errp)
+{
+    ...
+    DeviceState *dev = DEVICE(obj);
+    DeviceClass *dc = DEVICE_GET_CLASS(dev);
+    ...
+    if (value && !dev->realized) {
+        ...
+        if (dc->realize) {
+            dc->realize(dev, &local_err);
+            ...
+        }
+        ...
+        QLIST_FOREACH(bus, &dev->child_bus, sibling) {
+            if (!qbus_realize(bus, errp)) {
+                goto child_realize_fail;
+            }
+        }
+        ...
+       qatomic_store_release(&dev->realized, value);
+
+    } else if (!value && dev->realized) {
+
+        /*
+         * Change the value so that any concurrent users are aware
+         * that the device is going to be unrealized
+         *
+         * TODO: change .realized property to enum that states
+         * each phase of the device realization/unrealization
+         */
+
+        qatomic_set(&dev->realized, value);
+        /*
+         * Ensure that concurrent users see this update prior to
+         * any other changes done by unrealize.
+         */
+        smp_wmb();
+
+        QLIST_FOREACH(bus, &dev->child_bus, sibling) {
+            qbus_unrealize(bus);
+        }
+        ...
+        if (dc->unrealize) {
+            dc->unrealize(dev);
+        }
+        ...
+    }
+    ...
+}
+```
+
+可以看到，其核心即调用注册在**TYPE_DEVICE**的回调函数`dc->realize()`
+
+### 注册回调函数
+
+对于 **virtio-net-pci**，其类型链为 `virtio-net-pci` → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。其中有多个层级以不同方式参与，这里逐层分析。
+
+#### TYPE_PCI_DEVICE
+
+这层的 class_init 把 `DeviceClass::realize` 设为 **pci_qdev_realize()**：
+
+```c
+static const TypeInfo pci_device_type_info = {
+    .name = TYPE_PCI_DEVICE,
+    ...
+    .class_init = pci_device_class_init,
+    ...
+};
+
+static void pci_device_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *k = DEVICE_CLASS(klass);
+
+    k->realize = pci_qdev_realize;
+    ...
+}
+
+static void pci_qdev_realize(DeviceState *qdev, Error **errp)
+{
+    PCIDevice *pci_dev = (PCIDevice *)qdev;
+    PCIDeviceClass *pc = PCI_DEVICE_GET_CLASS(pci_dev);
+    ...
+    if (pc->realize) {
+        pc->realize(pci_dev, &local_err);
+        if (local_err) {
+            error_propagate(errp, local_err);
+            do_pci_unregister_device(pci_dev);
+            return;
+        }
+    }
+    ...
+}
+```
+
+可以看到，PCI 设备其实有**两层** realize 回调：一层是所有 QOM 设备通用的 `DeviceClass::realize`，TYPE_PCI_DEVICE 把它设为 [**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031)；另一层是 PCI 设备特有的 `PCIDeviceClass::realize`，由具体设备自己注册。[**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031) 会完成 acpi-index 校验、devfn/BAR 分配、romfile 加载等通用 PCI 工作，最后调用 `pc->realize()`，把控制权交给具体设备。
+
+#### TYPE_VIRTIO_PCI
+
+```c
+static const TypeInfo virtio_pci_info = {
+    .name          = TYPE_VIRTIO_PCI,
+    ...
+    .class_init    = virtio_pci_class_init,
+    ...
+};
+
+static void virtio_pci_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    VirtioPCIClass *vpciklass = VIRTIO_PCI_CLASS(klass);
+    ...
+    k->realize = virtio_pci_realize;
+    ...
+    device_class_set_parent_realize(dc, virtio_pci_dc_realize,
+                                    &vpciklass->parent_dc_realize);
+    ...
+}
+
+static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
+{
+    VirtioPCIClass *vpciklass = VIRTIO_PCI_GET_CLASS(qdev);
+    ...
+    vpciklass->parent_dc_realize(qdev, errp);
+}
+
+static void virtio_pci_realize(PCIDevice *pci_dev, Error **errp)
+{
+    VirtIOPCIProxy *proxy = VIRTIO_PCI(pci_dev);
+    VirtioPCIClass *k = VIRTIO_PCI_GET_CLASS(pci_dev);
+    ...
+    if (k->realize) {
+        k->realize(proxy, errp);
+    }
+}
+```
+
+可以看到，这里注册了两层回调，而且都是**包装**而不是简单覆盖：
+
+- 把 `PCIDeviceClass::realize` 设为 [**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272)，于是 **pci_qdev_realize()** 处理完通用 PCI 逻辑后就会调用它
+- [**device_class_set_parent_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L855) 把 `DeviceClass::realize` 换成 [**virtio_pci_dc_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2490)，同时把原来的 `pci_qdev_realize()` 存进 `vpciklass->parent_dc_realize`。因此它并没有丢掉父类逻辑：先按 `virtio_pci_modern()` 等配置补上 `QEMU_PCI_CAP_EXPRESS`，再调用 `parent_dc_realize()` 回到 **pci_qdev_realize()**
+- [**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272) 布置好 legacy / MSI-X / modern BAR 与 capability 之后，最后调用 `k->realize(proxy, errp)`，即具体设备注册在 **VirtioPCIClass** 上的回调
+
+所以这一层的调用顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `VirtioPCIClass::realize`。
+
+#### TYPE_VIRTIO_NET_PCI
+
+这层的 class_init 把 `VirtioPCIClass::realize` 设为 **virtio_net_pci_realize()**：
+
+```c
+static const VirtioPCIDeviceTypeInfo virtio_net_pci_info = {
+    .base_name             = TYPE_VIRTIO_NET_PCI,   /* "virtio-net-pci-base" */
+    .generic_name          = "virtio-net-pci",
+    .transitional_name     = "virtio-net-pci-transitional",
+    .non_transitional_name = "virtio-net-pci-non-transitional",
+    .instance_size = sizeof(VirtIONetPCI),
+    .instance_init = virtio_net_pci_instance_init,
+    .class_init    = virtio_net_pci_class_init,
+};
+
+void virtio_pci_types_register(const VirtioPCIDeviceTypeInfo *t)
+{
+    char *base_name = NULL;
+    TypeInfo base_type_info = {
+        .name          = t->base_name,
+        .parent        = t->parent ? t->parent : TYPE_VIRTIO_PCI,
+        .instance_size = t->instance_size,
+        .instance_init = t->instance_init,
+        .instance_finalize = t->instance_finalize,
+        .class_size    = t->class_size,
+        .abstract      = true,
+        .interfaces    = t->interfaces,
+    };
+    ...
+    base_type_info.class_init = virtio_pci_base_class_init;
+    base_type_info.class_data = (void *)t;
+
+    type_register(&base_type_info);
+    ...
+}
+
+static void virtio_pci_base_class_init(ObjectClass *klass, void *data)
+{
+    const VirtioPCIDeviceTypeInfo *t = data;
+    if (t->class_init) {
+        t->class_init(klass, NULL);
+    }
+}
+
+static void virtio_net_pci_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    VirtioPCIClass *vpciklass = VIRTIO_PCI_CLASS(klass);
+    ...
+    vpciklass->realize = virtio_net_pci_realize;
+}
+```
+
+因此，最终 `virtio-net-pci`的实例化顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `virtio_net_pci_realize()`。
+
+### 回调逻辑
