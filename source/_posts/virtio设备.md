@@ -1653,7 +1653,11 @@ qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0
 2. **设置属性**：继续解析 `netdev=hostnet0` 等剩余参数，把后端节点记录进 VirtIONet 的 `nic_conf.peers`，见[关联前后端](#关联前后端)
 3. **实例化设备**：真正创建 virtqueue 与前端 `NetClientState`，并与后端节点互设 `peer`，见[实例化设备](#实例化设备)
 
-而 qemu 在 main() 之前就已通过 `type_init()` 注册了 **virtio-net-pci** 的类型信息，如下所示：
+根据前面可知，整个 **virtio-net-pci** 实际上包含两个设备：**TYPE_VIRTIO_PCI** 类型的virtio传输层的PCI实现，和内嵌 **TYPE_VIRTIO_NET** 类型的真正virtio网卡设备，因此自然其需要初始化两个设备。由于 **TYPE_VIRTIO_PCI** 是 **virtio-net-pci** 的父类型，而 **TYPE_VIRTIO_NET** 是 **virtio-net-pci** 的内嵌类型，因此在初始化 **virtio-net-pci** 过程中就会初始化 父类 **TYPE_VIRTIO_PCI**，而在 **virtio-net-pci** 的初始化函数中会单独完成内嵌类型 **TYPE_VIRTIO_NET** 的初始化。
+
+### virtio-net-pci
+
+qemu 在 main() 之前就已通过 `type_init()` 注册了 **virtio-net-pci** 的类型信息，如下所示：
 
 ```c
 #define TYPE_VIRTIO_NET_PCI "virtio-net-pci-base"
@@ -1701,6 +1705,43 @@ void virtio_pci_types_register(const VirtioPCIDeviceTypeInfo *t)
         type_register(&generic_type_info);
     }
 }
+
+static const TypeInfo virtio_pci_info = {
+    .name          = TYPE_VIRTIO_PCI,
+    .parent        = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(VirtIOPCIProxy),
+    .class_init    = virtio_pci_class_init,
+    .class_size    = sizeof(VirtioPCIClass),
+    .abstract      = true,
+};
+
+static const TypeInfo pci_device_type_info = {
+    .name = TYPE_PCI_DEVICE,
+    .parent = TYPE_DEVICE,
+    .instance_size = sizeof(PCIDevice),
+    .abstract = true,
+    .class_size = sizeof(PCIDeviceClass),
+    .class_init = pci_device_class_init,
+    .class_base_init = pci_device_class_base_init,
+};
+
+static const TypeInfo device_type_info = {
+    .name = TYPE_DEVICE,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(DeviceState),
+    .instance_init = device_initfn,
+    .instance_post_init = device_post_init,
+    .instance_finalize = device_finalize,
+    .class_base_init = device_class_base_init,
+    .class_init = device_class_init,
+    .abstract = true,
+    .class_size = sizeof(DeviceClass),
+    .interfaces = (InterfaceInfo[]) {
+        { TYPE_VMSTATE_IF },
+        { TYPE_RESETTABLE_INTERFACE },
+        { }
+    }
+};
 ```
 
 可以看到，该函数会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和generic 类型 **virtio-net-pci** 等
@@ -1840,6 +1881,196 @@ void virtio_instance_init_common(Object *proxy_obj, void *data,
 有意思的是，子设备的名字虽然叫 "virtio-backend"，但它在网络拓扑上却是前端节点：这个名字是站在 PCI 传输层代理（VirtIOPCIProxy）的视角取的——对传输层而言，承载设备语义的 VirtIONet 是其"后端"实现。
 
 至此前端对象已初始化完成，但它还只是个"空壳"：vdev 的 `nic_conf.peers` 仍是空的，也没有任何 virtqueue。接下来才轮到属性解析，把 `netdev=hostnet0` 真正落到实处。
+
+### TYPE_VIRTIO_NET
+
+前面在 **virtio_instance_init_common()** 中会调用 **object_initialize_child_with_props()** 将内嵌的 `dev->vdev`，即 **TYPE_VIRTIO_NET** 进行初始化。类似的，qemu在main()之前也通过 `type_init()` 注册了 **TYPE_VIRTIO_NET** 的类型信息，如下所示：
+
+```c
+static const TypeInfo virtio_net_info = {
+    .name = TYPE_VIRTIO_NET,
+    .parent = TYPE_VIRTIO_DEVICE,
+    .instance_size = sizeof(VirtIONet),
+    .instance_init = virtio_net_instance_init,
+    .class_init = virtio_net_class_init,
+};
+
+static const TypeInfo virtio_device_info = {
+    .name = TYPE_VIRTIO_DEVICE,
+    .parent = TYPE_DEVICE,
+    .instance_size = sizeof(VirtIODevice),
+    .class_init = virtio_device_class_init,
+    .instance_finalize = virtio_device_instance_finalize,
+    .abstract = true,
+    .class_size = sizeof(VirtioDeviceClass),
+};
+
+static const TypeInfo device_type_info = {
+    .name = TYPE_DEVICE,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(DeviceState),
+    .instance_init = device_initfn,
+    .instance_post_init = device_post_init,
+    .instance_finalize = device_finalize,
+    .class_base_init = device_class_base_init,
+    .class_init = device_class_init,
+    .abstract = true,
+    .class_size = sizeof(DeviceClass),
+    .interfaces = (InterfaceInfo[]) {
+        { TYPE_VMSTATE_IF },
+        { TYPE_RESETTABLE_INTERFACE },
+        { }
+    }
+};
+```
+
+可以看到，当 **object_initialize_child_with_props()** 初始化 **TYPE_VIRTIO_NET** 对象时，QOM 的 **object_init_with_type()** 同样沿着继承链 **TYPE_VIRTIO_NET** → **TYPE_DEVICE** → **TYPE_OBJECT** 逐层递归到基类，再在返回途中调用各层的 `instance_init` 初始化函数即可。这条链上只有 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET** 的 `instance_init` 非空，于是会先后调用 **device_initfn()** 和 [**virtio_net_instance_init()**]()，如下所示
+
+```c
+//#0  device_initfn (obj=0x555557d68de0) at ../hw/core/qdev.c:654
+//#1  0x0000555555d9e754 in object_init_with_type (obj=0x555557d68de0, 
+//    ti=0x555556eef8e0) at ../qom/object.c:429
+//#2  0x0000555555d9e736 in object_init_with_type (obj=0x555557d68de0, 
+//    ti=0x555556ee7b00) at ../qom/object.c:425
+//#3  0x0000555555d9e736 in object_init_with_type (obj=0x555557d68de0, 
+//    ti=0x555556ee6ac0) at ../qom/object.c:425
+//#4  0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d68de0, 
+//    size=9336, type=0x555556ee6ac0) at ../qom/object.c:571
+//#5  0x0000555555d9ed84 in object_initialize (data=0x555557d68de0, size=9336, 
+//    typename=0x55555615c70d "virtio-net-device") at ../qom/object.c:595
+//#6  0x0000555555d9eedb in object_initialize_child_with_propsv (
+//    parentobj=0x555557d608f0, propname=0x555556156dc6 "virtio-backend", 
+//    childobj=0x555557d68de0, size=9336, 
+//    type=0x55555615c70d "virtio-net-device", 
+//    errp=0x555556e837f8 <error_abort>, vargs=0x7fffffffd240)
+//    at ../qom/object.c:625
+//#7  0x0000555555d9ee6f in object_initialize_child_with_props (
+//    parentobj=0x555557d608f0, propname=0x555556156dc6 "virtio-backend", 
+//    childobj=0x555557d68de0, size=9336, 
+//    type=0x55555615c70d "virtio-net-device", errp=0x555556e837f8 <error_abort>)
+//    at ../qom/object.c:608
+//#8  0x0000555555d04db0 in virtio_instance_init_common (
+//    proxy_obj=0x555557d608f0, data=0x555557d68de0, vdev_size=9336, 
+//    vdev_name=0x55555615c70d "virtio-net-device") at ../hw/virtio/virtio.c:3211
+//#9  0x0000555555d1665f in virtio_net_pci_instance_init (obj=0x555557d608f0)
+//    at ../hw/virtio/virtio-net-pci.c:87
+//#10 0x0000555555d9e754 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec530) at ../qom/object.c:429
+//#11 0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec6f0) at ../qom/object.c:425
+//#12 0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d608f0, 
+//    size=43376, type=0x555556eec6f0) at ../qom/object.c:571
+//#13 0x0000555555d9f4cf in object_new_with_type (type=0x555556eec6f0)
+//    at ../qom/object.c:791
+//#14 0x0000555555d9f533 in object_new (typename=0x555557d60370 "virtio-net-pci")
+//    at ../qom/object.c:806
+//#15 0x0000555555d9704f in qdev_new (name=0x555557d60370 "virtio-net-pci")
+//    at ../hw/core/qdev.c:166
+//#16 0x0000555555b26b33 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:681
+//#17 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#18 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#19 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#20 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#21 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#22 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#23 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void device_initfn(Object *obj)
+{
+    DeviceState *dev = DEVICE(obj);
+
+    if (phase_check(PHASE_MACHINE_READY)) {
+        dev->hotplugged = 1;
+        qdev_hot_added = true;
+    }
+
+    dev->instance_id_alias = -1;
+    dev->realized = false;
+    dev->allow_unplug_during_migration = false;
+
+    QLIST_INIT(&dev->gpios);
+    QLIST_INIT(&dev->clocks);
+}
+
+//#0  virtio_net_instance_init (obj=0x555557d68de0)
+//    at ../hw/net/virtio-net.c:3881
+//#1  0x0000555555d9e754 in object_init_with_type (obj=0x555557d68de0, 
+//    ti=0x555556ee6ac0) at ../qom/object.c:429
+//#2  0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d68de0, 
+//    size=9336, type=0x555556ee6ac0) at ../qom/object.c:571
+//#3  0x0000555555d9ed84 in object_initialize (data=0x555557d68de0, size=9336, 
+//    typename=0x55555615c70d "virtio-net-device") at ../qom/object.c:595
+//#4  0x0000555555d9eedb in object_initialize_child_with_propsv (
+//    parentobj=0x555557d608f0, propname=0x555556156dc6 "virtio-backend", 
+//    childobj=0x555557d68de0, size=9336, 
+//    type=0x55555615c70d "virtio-net-device", 
+//    errp=0x555556e837f8 <error_abort>, vargs=0x7fffffffd240)
+//    at ../qom/object.c:625
+//#5  0x0000555555d9ee6f in object_initialize_child_with_props (
+//    parentobj=0x555557d608f0, propname=0x555556156dc6 "virtio-backend", 
+//    childobj=0x555557d68de0, size=9336, 
+//    type=0x55555615c70d "virtio-net-device", errp=0x555556e837f8 <error_abort>)
+//    at ../qom/object.c:608
+//#6  0x0000555555d04db0 in virtio_instance_init_common (
+//    proxy_obj=0x555557d608f0, data=0x555557d68de0, vdev_size=9336, 
+//    vdev_name=0x55555615c70d "virtio-net-device") at ../hw/virtio/virtio.c:3211
+//#7  0x0000555555d1665f in virtio_net_pci_instance_init (obj=0x555557d608f0)
+//    at ../hw/virtio/virtio-net-pci.c:87
+//#8  0x0000555555d9e754 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec530) at ../qom/object.c:429
+//#9  0x0000555555d9e736 in object_init_with_type (obj=0x555557d608f0, 
+//    ti=0x555556eec6f0) at ../qom/object.c:425
+//#10 0x0000555555d9ecff in object_initialize_with_type (obj=0x555557d608f0, 
+//    size=43376, type=0x555556eec6f0) at ../qom/object.c:571
+//#11 0x0000555555d9f4cf in object_new_with_type (type=0x555556eec6f0)
+//    at ../qom/object.c:791
+//#12 0x0000555555d9f533 in object_new (typename=0x555557d60370 "virtio-net-pci")
+//    at ../qom/object.c:806
+//#13 0x0000555555d9704f in qdev_new (name=0x555557d60370 "virtio-net-pci")
+//    at ../hw/core/qdev.c:166
+//#14 0x0000555555b26b33 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:681
+//#15 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#16 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#17 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#18 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#19 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#20 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#21 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void virtio_net_instance_init(Object *obj)
+{
+    VirtIONet *n = VIRTIO_NET(obj);
+
+    /*
+     * The default config_size is sizeof(struct virtio_net_config).
+     * Can be overridden with virtio_net_set_config_size.
+     */
+    n->config_size = sizeof(struct virtio_net_config);
+    device_add_bootindex_property(obj, &n->nic_conf.bootindex,
+                                  "bootindex", "/ethernet-phy@0",
+                                  DEVICE(n));
+
+    ebpf_rss_init(&n->ebpf_rss);
+}
+```
+
+可以看到
 
 ## 关联前后端
 
@@ -2142,9 +2373,13 @@ static void device_set_realized(Object *obj, bool value, Error **errp)
 
 ### 注册回调函数
 
+根据前面可知，对于 **virtio-net-pci**设备，其实际上由两个设备构成，**TYPE_VIRTIO_PCI**的virtio传输层设备和 内嵌的 **TYPE_VIRTIO_NET**类型的真正virtio网卡设备，因此其同样会注册两个类型的回调函数
+
+#### virtio-net-pci
+
 对于 **virtio-net-pci**，其类型链为 `virtio-net-pci` → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。其中有多个层级以不同方式参与，这里逐层分析。
 
-#### TYPE_PCI_DEVICE
+##### TYPE_PCI_DEVICE
 
 这层的 class_init 把 `DeviceClass::realize` 设为 **pci_qdev_realize()**：
 
@@ -2183,7 +2418,7 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
 
 可以看到，PCI 设备其实有**两层** realize 回调：一层是所有 QOM 设备通用的 `DeviceClass::realize`，TYPE_PCI_DEVICE 把它设为 [**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031)；另一层是 PCI 设备特有的 `PCIDeviceClass::realize`，由具体设备自己注册。[**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031) 会完成 acpi-index 校验、devfn/BAR 分配、romfile 加载等通用 PCI 工作，最后调用 `pc->realize()`，把控制权交给具体设备。
 
-#### TYPE_VIRTIO_PCI
+##### TYPE_VIRTIO_PCI
 
 ```c
 static const TypeInfo virtio_pci_info = {
@@ -2232,7 +2467,7 @@ static void virtio_pci_realize(PCIDevice *pci_dev, Error **errp)
 
 所以这一层的调用顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `VirtioPCIClass::realize`。
 
-#### TYPE_VIRTIO_NET_PCI
+##### TYPE_VIRTIO_NET_PCI
 
 这层的 class_init 把 `VirtioPCIClass::realize` 设为 **virtio_net_pci_realize()**：
 
@@ -2288,4 +2523,414 @@ static void virtio_net_pci_class_init(ObjectClass *klass, void *data)
 
 因此，最终 `virtio-net-pci`的实例化顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `virtio_net_pci_realize()`。
 
+#### TYPE_VIRTIO_NET
+
+
 ### 回调逻辑
+
+#### device_set_realized
+
+[**device_set_realized()**]()整个流程的入口，也是设备 `realized` 属性的 setter：`value` 为 `true` 表示实例化，即将设备从创建转换为真正可以工作；`false` 则表示反实例化，如下所示：
+
+```c
+//#0  device_set_realized (obj=0x555557d608f0, value=true, errp=0x7fffffffd4e0)
+//    at ../hw/core/qdev.c:472
+//#1  0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x5555561775c9 "realized", opaque=0x555556efcbc0, 
+//    errp=0x7fffffffd4e0) at ../qom/object.c:2358
+//#2  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", v=0x55555710fb60, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1472
+//#3  0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4e0)
+//    at ../qom/qom-qobject.c:28
+//#4  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=true, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1541
+//#5  0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, 
+//    bus=0x555557ca2d70, errp=0x7fffffffd4e0) at ../hw/core/qdev.c:292
+//#6  0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:718
+//#7  0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#8  0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#9  0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#10 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#11 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#12 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#13 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void device_set_realized(Object *obj, bool value, Error **errp)
+{
+    DeviceState *dev = DEVICE(obj);
+    DeviceClass *dc = DEVICE_GET_CLASS(dev);
+    HotplugHandler *hotplug_ctrl;
+    BusState *bus;
+    ...
+    if (value && !dev->realized) {
+        ...
+        if (dc->realize) {
+            dc->realize(dev, &local_err);
+            if (local_err != NULL) {
+                goto fail;
+            }
+        }
+
+        DEVICE_LISTENER_CALL(realize, Forward, dev);
+        ...
+        if (qdev_get_vmsd(dev)) {
+            if (vmstate_register_with_alias_id(VMSTATE_IF(dev),
+                                               VMSTATE_INSTANCE_ID_ANY,
+                                               qdev_get_vmsd(dev), dev,
+                                               dev->instance_id_alias,
+                                               dev->alias_required_for_version,
+                                               &local_err) < 0) {
+                goto post_realize_fail;
+            }
+        }
+
+        resettable_state_clear(&dev->reset);
+
+        QLIST_FOREACH(bus, &dev->child_bus, sibling) {
+            if (!qbus_realize(bus, errp)) {
+                goto child_realize_fail;
+            }
+        }
+        if (dev->hotplugged) {
+            resettable_assert_reset(OBJECT(dev), RESET_TYPE_COLD);
+            resettable_change_parent(OBJECT(dev), OBJECT(dev->parent_bus),
+                                     NULL);
+            resettable_release_reset(OBJECT(dev), RESET_TYPE_COLD);
+        }
+        dev->pending_deleted_event = false;
+
+        if (hotplug_ctrl) {
+            hotplug_handler_plug(hotplug_ctrl, dev, &local_err);
+            if (local_err != NULL) {
+                goto child_realize_fail;
+            }
+        }
+
+        qatomic_store_release(&dev->realized, value);
+
+    } else if (!value && dev->realized) {
+        ...
+    }
+    ...
+}
+```
+
+可以看到，它基于 `dev->realized` 保证只在状态真正变化时才执行。核心逻辑是完成必要的检查后，调用 `dc->realize()` 完成具体设备自己的实例化逻辑，然后完成相关的通知、注册和复位逻辑，并最终更新 `dev->realized` 完成状态更新
+
+#### virtio_pci_dc_realize
+
+[**virtio_pci_dc_realize()**]()是TYPE_VIRTIO_PCI类型通过**device_class_set_parent_realize()**在TYPE_PCI_DEVICE注册的realize函数前插入的realize函数，应当是处理TYPE_VIRTIO_PCI特有的逻辑，如下所示：
+
+```c
+//#0  virtio_pci_dc_realize (qdev=0x555557d608f0, errp=0x7fffffffd2b0)
+//    at ../hw/virtio/virtio-pci.c:2492
+//#1  0x0000555555d97ddc in device_set_realized (obj=0x555557d608f0, value=true, 
+//    errp=0x7fffffffd4e0) at ../hw/core/qdev.c:510
+//#2  0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x5555561775c9 "realized", opaque=0x555556efcbc0, 
+//    errp=0x7fffffffd4e0) at ../qom/object.c:2358
+//#3  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", v=0x55555710fb60, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1472
+//#4  0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4e0)
+//    at ../qom/qom-qobject.c:28
+//#5  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=true, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1541
+//#6  0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, 
+//    bus=0x555557ca2d70, errp=0x7fffffffd4e0) at ../hw/core/qdev.c:292
+//#7  0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:718
+//#8  0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#9  0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#10 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#11 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#12 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#13 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#14 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
+{
+    VirtioPCIClass *vpciklass = VIRTIO_PCI_GET_CLASS(qdev);
+    VirtIOPCIProxy *proxy = VIRTIO_PCI(qdev);
+    PCIDevice *pci_dev = &proxy->pci_dev;
+
+    if (!(proxy->flags & VIRTIO_PCI_FLAG_DISABLE_PCIE) &&
+        virtio_pci_modern(proxy)) {
+        pci_dev->cap_present |= QEMU_PCI_CAP_EXPRESS;
+    }
+
+    vpciklass->parent_dc_realize(qdev, errp);
+}
+```
+
+可以看到，其会根据TYPE_VIRTIO_PCI数据结构(VirtIOPCIProxy)的预设标志位设置TYPE_PCI_DEVICE数据结构(PCIDevice) `cap_present` 字段，紧接着调用被替换掉的，原始TYPE_PCI_DEVICE注册的realize函数，即 **pci_qdev_realize()**。由于其他设备并不会使用该设置，但**pci_qdev_realize()**中需要处理该字段，因此这个实例函数必须插入在**pci_qdev_realize()**之前，从而在其之前执行。
+
+#### pci_qdev_realize
+
+[**pci_qdev_realize()**]()所有 PCI 设备共用的 realize 函数，由 **TYPE_PCI_DEVICE** 注册，负责与具体设备无关的通用 PCI 工作，逻辑如下：
+
+```c
+//#0  pci_qdev_realize (qdev=0x555557d608f0, errp=0x7fffffffd2b0)
+//    at ../hw/pci/pci.c:2033
+//#1  0x0000555555ae83ff in virtio_pci_dc_realize (qdev=0x555557d608f0, 
+//    errp=0x7fffffffd2b0) at ../hw/virtio/virtio-pci.c:2501
+//#2  0x0000555555d97ddc in device_set_realized (obj=0x555557d608f0, value=true, 
+//    errp=0x7fffffffd4e0) at ../hw/core/qdev.c:510
+//#3  0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x5555561775c9 "realized", opaque=0x555556efcbc0, 
+//    errp=0x7fffffffd4e0) at ../qom/object.c:2358
+//#4  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", v=0x55555710fb60, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1472
+//#5  0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4e0)
+//    at ../qom/qom-qobject.c:28
+//#6  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=true, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1541
+//#7  0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, 
+//    bus=0x555557ca2d70, errp=0x7fffffffd4e0) at ../hw/core/qdev.c:292
+//#8  0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:718
+//#9  0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#10 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#11 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#12 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#13 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#14 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#15 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void pci_qdev_realize(DeviceState *qdev, Error **errp)
+{
+    PCIDevice *pci_dev = (PCIDevice *)qdev;
+    PCIDeviceClass *pc = PCI_DEVICE_GET_CLASS(pci_dev);
+    ObjectClass *klass = OBJECT_CLASS(pc);
+    Error *local_err = NULL;
+    bool is_default_rom;
+    uint16_t class_id;
+    ...
+    /* initialize cap_present for pci_is_express() and pci_config_size(),
+     * Note that hybrid PCIs are not set automatically and need to manage
+     * QEMU_PCI_CAP_EXPRESS manually */
+    if (object_class_dynamic_cast(klass, INTERFACE_PCIE_DEVICE) &&
+       !object_class_dynamic_cast(klass, INTERFACE_CONVENTIONAL_PCI_DEVICE)) {
+        pci_dev->cap_present |= QEMU_PCI_CAP_EXPRESS;
+    }
+
+    if (object_class_dynamic_cast(klass, INTERFACE_CXL_DEVICE)) {
+        pci_dev->cap_present |= QEMU_PCIE_CAP_CXL;
+    }
+
+    pci_dev = do_pci_register_device(pci_dev,
+                                     object_get_typename(OBJECT(qdev)),
+                                     pci_dev->devfn, errp);
+    if (pci_dev == NULL)
+        return;
+
+    if (pc->realize) {
+        pc->realize(pci_dev, &local_err);
+        if (local_err) {
+            error_propagate(errp, local_err);
+            do_pci_unregister_device(pci_dev);
+            return;
+        }
+    }
+    ...
+    pci_set_power(pci_dev, true);
+
+    pci_dev->msi_trigger = pci_msi_trigger;
+}
+```
+
+可以看到，其在进行必要的检查后，会首先完成 `cap_present` 设备类型能力的初始化；然后调用[**do_pci_register_device()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L1139) 将其真正注册，即分配**AddressSpace**和配置空间等资源并挂入总线；接着调用 `pc->realize` 完成设备剩余资源的分配和设置；最后调用[**pci_set_power()**]()使能设备，使guest可见设备资源并进行初始化。
+
+#### virtio_pci_realize
+
+[**virtio_pci_realize()**]() 则是由 **TYPE_VIRTIO_PCI** 注册，负责所有 virtio-pci 传输层共有的实例化工作，如下所示：
+
+```c
+//#0  virtio_pci_realize (pci_dev=0x555557d608f0, errp=0x7fffffffd1f0)
+//    at ../hw/virtio/virtio-pci.c:2274
+//#1  0x0000555555a1b815 in pci_qdev_realize (qdev=0x555557d608f0, 
+//    errp=0x7fffffffd2b0) at ../hw/pci/pci.c:2093
+//#2  0x0000555555ae83ff in virtio_pci_dc_realize (qdev=0x555557d608f0, 
+//    errp=0x7fffffffd2b0) at ../hw/virtio/virtio-pci.c:2501
+//#3  0x0000555555d97ddc in device_set_realized (obj=0x555557d608f0, value=true, 
+//    errp=0x7fffffffd4e0) at ../hw/core/qdev.c:510
+//#4  0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x5555561775c9 "realized", opaque=0x555556efcbc0, 
+//    errp=0x7fffffffd4e0) at ../qom/object.c:2358
+//#5  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", v=0x55555710fb60, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1472
+//#6  0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4e0)
+//    at ../qom/qom-qobject.c:28
+//#7  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=true, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1541
+//#8  0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, 
+//    bus=0x555557ca2d70, errp=0x7fffffffd4e0) at ../hw/core/qdev.c:292
+//#9  0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:718
+//#10 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#11 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#12 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#13 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#14 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#15 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#16 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void virtio_pci_realize(PCIDevice *pci_dev, Error **errp)
+{
+    VirtIOPCIProxy *proxy = VIRTIO_PCI(pci_dev);
+    VirtioPCIClass *k = VIRTIO_PCI_GET_CLASS(pci_dev);
+    ...
+    /*
+     * virtio pci bar layout used by default.
+     * subclasses can re-arrange things if needed.
+     *
+     *   region 0   --  virtio legacy io bar
+     *   region 1   --  msi-x bar
+     *   region 2   --  virtio modern io bar (off by default)
+     *   region 4+5 --  virtio modern memory (64bit) bar
+     *
+     */
+    proxy->legacy_io_bar_idx  = 0;
+    proxy->msix_bar_idx       = 1;
+    proxy->modern_io_bar_idx  = 2;
+    proxy->modern_mem_bar_idx = 4;
+
+    proxy->common.offset = 0x0;
+    proxy->common.size = 0x1000;
+    proxy->common.type = VIRTIO_PCI_CAP_COMMON_CFG;
+
+    proxy->isr.offset = 0x1000;
+    proxy->isr.size = 0x1000;
+    proxy->isr.type = VIRTIO_PCI_CAP_ISR_CFG;
+
+    proxy->device.offset = 0x2000;
+    proxy->device.size = 0x1000;
+    proxy->device.type = VIRTIO_PCI_CAP_DEVICE_CFG;
+
+    proxy->notify.offset = 0x3000;
+    proxy->notify.size = virtio_pci_queue_mem_mult(proxy) * VIRTIO_QUEUE_MAX;
+    proxy->notify.type = VIRTIO_PCI_CAP_NOTIFY_CFG;
+
+    proxy->notify_pio.offset = 0x0;
+    proxy->notify_pio.size = 0x4;
+    proxy->notify_pio.type = VIRTIO_PCI_CAP_NOTIFY_CFG;
+
+    /* subclasses can enforce modern, so do this unconditionally */
+    ...
+    memory_region_init(&proxy->modern_bar, OBJECT(proxy), "virtio-pci",
+                       /* PCI BAR regions must be powers of 2 */
+                       pow2ceil(proxy->notify.offset + proxy->notify.size));
+    ...
+    virtio_pci_bus_new(&proxy->bus, sizeof(proxy->bus), proxy);
+    if (k->realize) {
+        k->realize(proxy, errp);
+    }
+}
+```
+
+可以看到，其主要的工作则是将BAR布局等信息提前追背后，然后等待 `k->realize()` 完成具体设备的后续资源分配
+
+#### virtio_net_pci_realize
+
+[**virtio_net_pci_realize()**]()则是最后的回调函数,其逻辑非常简单，即触发设备真正的virtio网卡设备的实例化，如下所示：
+
+```c
+//#0  virtio_net_pci_realize (vpci_dev=0x555557d608f0, errp=0x7fffffffd1f0)
+//    at ../hw/virtio/virtio-net-pci.c:51
+//#1  0x0000555555ae7fed in virtio_pci_realize (pci_dev=0x555557d608f0, 
+//    errp=0x7fffffffd1f0) at ../hw/virtio/virtio-pci.c:2407
+//#2  0x0000555555a1b815 in pci_qdev_realize (qdev=0x555557d608f0, 
+//    errp=0x7fffffffd2b0) at ../hw/pci/pci.c:2093
+//#3  0x0000555555ae83ff in virtio_pci_dc_realize (qdev=0x555557d608f0, 
+//    errp=0x7fffffffd2b0) at ../hw/virtio/virtio-pci.c:2501
+//#4  0x0000555555d97ddc in device_set_realized (obj=0x555557d608f0, value=true, 
+//    errp=0x7fffffffd4e0) at ../hw/core/qdev.c:510
+//#5  0x0000555555da30a8 in property_set_bool (obj=0x555557d608f0, 
+//    v=0x55555710fb60, name=0x5555561775c9 "realized", opaque=0x555556efcbc0, 
+//    errp=0x7fffffffd4e0) at ../qom/object.c:2358
+//#6  0x0000555555da0e6f in object_property_set (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", v=0x55555710fb60, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1472
+//#7  0x0000555555da593c in object_property_set_qobject (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=0x555556ef8ca0, errp=0x7fffffffd4e0)
+//    at ../qom/qom-qobject.c:28
+//#8  0x0000555555da11f5 in object_property_set_bool (obj=0x555557d608f0, 
+//    name=0x5555561775c9 "realized", value=true, errp=0x7fffffffd4e0)
+//    at ../qom/object.c:1541
+//#9  0x0000555555d97516 in qdev_realize (dev=0x555557d608f0, 
+//    bus=0x555557ca2d70, errp=0x7fffffffd4e0) at ../hw/core/qdev.c:292
+//#10 0x0000555555b26ca0 in qdev_device_add_from_qdict (opts=0x555557ad3c80, 
+//    from_json=false, errp=0x7fffffffd4e0) at ../system/qdev-monitor.c:718
+//#11 0x0000555555b26d40 in qdev_device_add (opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/qdev-monitor.c:737
+//#12 0x0000555555b30f21 in device_init_func (opaque=0x0, opts=0x555556ef91b0, 
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:1200
+//#13 0x0000555555f6dccd in qemu_opts_foreach (
+//    list=0x555556d7d6a0 <qemu_device_opts>, 
+//    func=0x555555b30ef2 <device_init_func>, opaque=0x0, 
+//    errp=0x555556e83800 <error_fatal>) at ../util/qemu-option.c:1135
+//#14 0x0000555555b34b34 in qemu_create_cli_devices () at ../system/vl.c:2637
+//#15 0x0000555555b34d6b in qmp_x_exit_preconfig (
+//    errp=0x555556e83800 <error_fatal>) at ../system/vl.c:2706
+//#16 0x0000555555b377ea in qemu_init (argc=38, argv=0x7fffffffd988)
+//    at ../system/vl.c:3739
+//#17 0x0000555555d92c58 in main (argc=38, argv=0x7fffffffd988)
+//    at ../system/main.c:47
+static void virtio_net_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
+{
+    DeviceState *qdev = DEVICE(vpci_dev);
+    VirtIONetPCI *dev = VIRTIO_NET_PCI(vpci_dev);
+    DeviceState *vdev = DEVICE(&dev->vdev);
+    VirtIONet *net = VIRTIO_NET(vdev);
+
+    if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {
+        vpci_dev->nvectors = 2 * MAX(net->nic_conf.peers.queues, 1)
+            + 1 /* Config interrupt */
+            + 1 /* Control vq */;
+    }
+
+    virtio_net_set_netclient_name(&dev->vdev, qdev->id,
+                                  object_get_typename(OBJECT(qdev)));
+    qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
+}
+```
