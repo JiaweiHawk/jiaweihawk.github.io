@@ -1655,7 +1655,7 @@ qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0
 
 根据前面可知，整个 **virtio-net-pci** 实际上包含两个设备：**TYPE_VIRTIO_PCI** 类型的virtio传输层的PCI实现，和内嵌 **TYPE_VIRTIO_NET** 类型的真正virtio网卡设备，因此自然其需要初始化两个设备。由于 **TYPE_VIRTIO_PCI** 是 **virtio-net-pci** 的父类型，而 **TYPE_VIRTIO_NET** 是 **virtio-net-pci** 的内嵌类型，因此在初始化 **virtio-net-pci** 过程中就会初始化 父类 **TYPE_VIRTIO_PCI**，而在 **virtio-net-pci** 的初始化函数中会单独完成内嵌类型 **TYPE_VIRTIO_NET** 的初始化。
 
-### virtio-net-pci
+### virtio-net-pci设备
 
 qemu 在 main() 之前就已通过 `type_init()` 注册了 **virtio-net-pci** 的类型信息，如下所示：
 
@@ -1882,7 +1882,7 @@ void virtio_instance_init_common(Object *proxy_obj, void *data,
 
 至此前端对象已初始化完成，但它还只是个"空壳"：vdev 的 `nic_conf.peers` 仍是空的，也没有任何 virtqueue。接下来才轮到属性解析，把 `netdev=hostnet0` 真正落到实处。
 
-### TYPE_VIRTIO_NET
+### TYPE_VIRTIO_NET设备
 
 前面在 **virtio_instance_init_common()** 中会调用 **object_initialize_child_with_props()** 将内嵌的 `dev->vdev`，即 **TYPE_VIRTIO_NET** 进行初始化。类似的，qemu在main()之前也通过 `type_init()` 注册了 **TYPE_VIRTIO_NET** 的类型信息，如下所示：
 
@@ -2375,7 +2375,7 @@ static void device_set_realized(Object *obj, bool value, Error **errp)
 
 根据前面可知，对于 **virtio-net-pci**设备，其实际上由两个设备构成，**TYPE_VIRTIO_PCI**的virtio传输层设备和 内嵌的 **TYPE_VIRTIO_NET**类型的真正virtio网卡设备，因此其同样会注册两个类型的回调函数
 
-#### virtio-net-pci
+#### virtio-net-pci设备
 
 对于 **virtio-net-pci**，其类型链为 `virtio-net-pci` → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。其中有多个层级以不同方式参与，这里逐层分析。
 
@@ -2523,8 +2523,68 @@ static void virtio_net_pci_class_init(ObjectClass *klass, void *data)
 
 因此，最终 `virtio-net-pci`的实例化顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `virtio_net_pci_realize()`。
 
-#### TYPE_VIRTIO_NET
+#### TYPE_VIRTIO_NET设备
 
+对于内嵌的TYPE_VIRTIO_NET设备，其类型链为 **TYPE_VIRTIO_NET** → **TYPE_VIRTIO_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。同样的，有多个层级以不同方式参与，这里同样进行逐层分析。
+
+##### TYPE_VIRTIO_DEVICE
+
+这层的class_init把 `DeviceClass::realize` 设为 [**virtio_device_realize()**]()
+
+```c
+static const TypeInfo virtio_device_info = {
+    .name = TYPE_VIRTIO_DEVICE,
+    ...
+    .class_init = virtio_device_class_init,
+    ...
+};
+
+static void virtio_device_class_init(ObjectClass *klass, void *data)
+{
+    ...
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = virtio_device_realize;
+    ...
+}
+
+static void virtio_device_realize(DeviceState *dev, Error **errp)
+{
+    ...
+    VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(dev);
+    ...
+    if (vdc->realize != NULL) {
+        vdc->realize(dev, &err);
+        if (err != NULL) {
+            error_propagate(errp, err);
+            return;
+        }
+    }
+    ...
+}
+```
+
+##### TYPE_VIRTIO_NET
+
+这层的class_init把 `VirtioDeviceClass::realize` 设为 [**virtio_device_realize()**]()
+
+```c
+static const TypeInfo virtio_net_info = {
+    .name = TYPE_VIRTIO_NET,
+    .parent = TYPE_VIRTIO_DEVICE,
+    ...
+    .class_init = virtio_net_class_init,
+};
+
+static void virtio_net_class_init(ObjectClass *klass, void *data)
+{
+    ...
+    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
+    ...
+    vdc->realize = virtio_net_device_realize;
+    ...
+}
+```
 
 ### 回调逻辑
 
