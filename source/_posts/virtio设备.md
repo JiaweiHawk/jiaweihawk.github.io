@@ -1653,7 +1653,7 @@ qemu 会在 [**qemu_create_cli_devices()**](https://elixir.bootlin.com/qemu/v9.0
 2. **设置属性**：继续解析 `netdev=hostnet0` 等剩余参数，把后端节点记录进 VirtIONet 的 `nic_conf.peers`，见[关联前后端](#关联前后端)
 3. **实例化设备**：真正创建 virtqueue 与前端 `NetClientState`，并与后端节点互设 `peer`，见[实例化设备](#实例化设备)
 
-根据前面可知，整个 **virtio-net-pci** 实际上包含两个设备：**TYPE_VIRTIO_PCI** 类型的virtio传输层的PCI实现，和内嵌 **TYPE_VIRTIO_NET** 类型的真正virtio网卡设备，因此自然其需要初始化两个设备。由于 **TYPE_VIRTIO_PCI** 是 **virtio-net-pci** 的父类型，而 **TYPE_VIRTIO_NET** 是 **virtio-net-pci** 的内嵌类型，因此在初始化 **virtio-net-pci** 过程中就会初始化 父类 **TYPE_VIRTIO_PCI**，而在 **virtio-net-pci** 的初始化函数中会单独完成内嵌类型 **TYPE_VIRTIO_NET** 的初始化。
+根据前面可知，整个 **virtio-net-pci** 实际上由两个设备组成：**TYPE_VIRTIO_PCI** 类型的 virtio 传输层 PCI 实现，以及内嵌的 **TYPE_VIRTIO_NET** 类型的真正 virtio 网卡设备，因此自然需要初始化两个设备。由于 **TYPE_VIRTIO_PCI** 处在 **virtio-net-pci** 的继承链上，QOM 会在初始化 **virtio-net-pci** 的过程中顺带完成它的初始化；而 **TYPE_VIRTIO_NET** 是 **virtio-net-pci** 内嵌的子设备，则由 **virtio-net-pci** 的 instance_init 单独完成初始化。下面分别进行分析
 
 ### virtio-net-pci设备
 
@@ -1744,7 +1744,7 @@ static const TypeInfo device_type_info = {
 };
 ```
 
-可以看到，该函数会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和generic 类型 **virtio-net-pci** 等
+可以看到，[**virtio_pci_types_register()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2569) 会一次注册一族相关类型：抽象基类型 **virtio-net-pci-base**（即 TYPE_VIRTIO_NET_PCI，父类型为 TYPE_VIRTIO_PCI）和 generic 类型 **virtio-net-pci** 等，后两者的父类型均为该基类型。
 
 当 qdev_new() 初始化 **virtio-net-pci** 对象时，QOM 的 [**object_init_with_type()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L422) 会沿继承链 **virtio-net-pci** → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT** 逐层递归到基类，再在返回途中调用各层的 instance_init，因此执行顺序与继承方向相反，基类在前、派生类在后。这条链上只有 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET_PCI** 的 instance_init 非空，于是实际会先后调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 和 [**virtio_net_pci_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L83)，如下所示
 
@@ -1880,11 +1880,11 @@ void virtio_instance_init_common(Object *proxy_obj, void *data,
 
 有意思的是，子设备的名字虽然叫 "virtio-backend"，但它在网络拓扑上却是前端节点：这个名字是站在 PCI 传输层代理（VirtIOPCIProxy）的视角取的——对传输层而言，承载设备语义的 VirtIONet 是其"后端"实现。
 
-至此前端对象已初始化完成，但它还只是个"空壳"：vdev 的 `nic_conf.peers` 仍是空的，也没有任何 virtqueue。接下来才轮到属性解析，把 `netdev=hostnet0` 真正落到实处。
+至此 PCI 代理对象已初始化完成，但前端对象的 vdev 还只是个"空壳"：`nic_conf.peers` 仍是空的，也没有任何 virtqueue。而 vdev 自身的初始化正是在 **virtio_instance_init_common()** 中完成的，下面进一步展开
 
 ### TYPE_VIRTIO_NET设备
 
-前面在 **virtio_instance_init_common()** 中会调用 **object_initialize_child_with_props()** 将内嵌的 `dev->vdev`，即 **TYPE_VIRTIO_NET** 进行初始化。类似的，qemu在main()之前也通过 `type_init()` 注册了 **TYPE_VIRTIO_NET** 的类型信息，如下所示：
+前面 [**virtio_instance_init_common()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L3206) 中会调用 [**object_initialize_child_with_props()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L598) 把内嵌的 `dev->vdev` 按 **TYPE_VIRTIO_NET** 类型进行初始化。类似的，qemu 在 main() 之前也已通过 `type_init()` 注册了 **TYPE_VIRTIO_NET** 的类型信息，如下所示：
 
 ```c
 static const TypeInfo virtio_net_info = {
@@ -1924,7 +1924,7 @@ static const TypeInfo device_type_info = {
 };
 ```
 
-可以看到，当 **object_initialize_child_with_props()** 初始化 **TYPE_VIRTIO_NET** 对象时，QOM 的 **object_init_with_type()** 同样沿着继承链 **TYPE_VIRTIO_NET** → **TYPE_DEVICE** → **TYPE_OBJECT** 逐层递归到基类，再在返回途中调用各层的 `instance_init` 初始化函数即可。这条链上只有 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET** 的 `instance_init` 非空，于是会先后调用 **device_initfn()** 和 [**virtio_net_instance_init()**]()，如下所示
+可以看到，当 **object_initialize_child_with_props()** 初始化 **TYPE_VIRTIO_NET** 对象时，QOM 的 [**object_init_with_type()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/qom/object.c#L422) 同样沿着继承链 **TYPE_VIRTIO_NET** → **TYPE_VIRTIO_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT** 逐层递归到基类，再在返回途中调用各层的 `instance_init`。这条链上只有 **TYPE_DEVICE** 与 **TYPE_VIRTIO_NET** 的 `instance_init` 非空，于是会先后调用 [**device_initfn()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L652) 和 [**virtio_net_instance_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L3879)，如下所示
 
 ```c
 //#0  device_initfn (obj=0x555557d68de0) at ../hw/core/qdev.c:654
@@ -2070,7 +2070,7 @@ static void virtio_net_instance_init(Object *obj)
 }
 ```
 
-可以看到
+可以看到，其仅初始化了对象的必要字段，与 virtio-net-pci 一样，此时的 vdev 也还只是个"空壳"：没有任何 virtqueue 与前端 `NetClientState`。至此前端对象初始化完成，接下来才轮到属性解析，把 `netdev=hostnet0` 真正落到实处
 
 ## 关联前后端
 
@@ -2373,15 +2373,15 @@ static void device_set_realized(Object *obj, bool value, Error **errp)
 
 ### 注册回调函数
 
-根据前面可知，对于 **virtio-net-pci**设备，其实际上由两个设备构成，**TYPE_VIRTIO_PCI**的virtio传输层设备和 内嵌的 **TYPE_VIRTIO_NET**类型的真正virtio网卡设备，因此其同样会注册两个类型的回调函数
+根据前面可知，**virtio-net-pci** 实际上由两个设备构成：**TYPE_VIRTIO_PCI** 类型的 virtio 传输层设备，以及内嵌的 **TYPE_VIRTIO_NET** 类型的真正 virtio 网卡设备，因此两者会分别注册自己的回调函数，下面分别进行分析
 
 #### virtio-net-pci设备
 
-对于 **virtio-net-pci**，其类型链为 `virtio-net-pci` → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。其中有多个层级以不同方式参与，这里逐层分析。
+对于 **virtio-net-pci**，其类型链为 `virtio-net-pci` → **TYPE_VIRTIO_NET_PCI** → **TYPE_VIRTIO_PCI** → **TYPE_PCI_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。其中有多层都以不同的方式参与实例化，这里逐层进行分析
 
 ##### TYPE_PCI_DEVICE
 
-这层的 class_init 把 `DeviceClass::realize` 设为 **pci_qdev_realize()**：
+这一层的 class_init 把 `DeviceClass::realize` 设为 [**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031)：
 
 ```c
 static const TypeInfo pci_device_type_info = {
@@ -2416,7 +2416,9 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
 }
 ```
 
-可以看到，PCI 设备其实有**两层** realize 回调：一层是所有 QOM 设备通用的 `DeviceClass::realize`，TYPE_PCI_DEVICE 把它设为 [**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031)；另一层是 PCI 设备特有的 `PCIDeviceClass::realize`，由具体设备自己注册。[**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031) 会完成 acpi-index 校验、devfn/BAR 分配、romfile 加载等通用 PCI 工作，最后调用 `pc->realize()`，把控制权交给具体设备。
+可以看到，TYPE_PCI_DEVICE 会将 `DeviceClass::realize` 设为 [**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031)。
+
+[**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031) 会完成一些通用 PCI 工作，中间会调用 `pc->realize()`，把控制权交给具体设备
 
 ##### TYPE_VIRTIO_PCI
 
@@ -2462,14 +2464,14 @@ static void virtio_pci_realize(PCIDevice *pci_dev, Error **errp)
 可以看到，这里注册了两层回调，而且都是**包装**而不是简单覆盖：
 
 - 把 `PCIDeviceClass::realize` 设为 [**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272)，于是 **pci_qdev_realize()** 处理完通用 PCI 逻辑后就会调用它
-- [**device_class_set_parent_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L855) 把 `DeviceClass::realize` 换成 [**virtio_pci_dc_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2490)，同时把原来的 `pci_qdev_realize()` 存进 `vpciklass->parent_dc_realize`。因此它并没有丢掉父类逻辑：先按 `virtio_pci_modern()` 等配置补上 `QEMU_PCI_CAP_EXPRESS`，再调用 `parent_dc_realize()` 回到 **pci_qdev_realize()**
-- [**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272) 布置好 legacy / MSI-X / modern BAR 与 capability 之后，最后调用 `k->realize(proxy, errp)`，即具体设备注册在 **VirtioPCIClass** 上的回调
+- [**device_class_set_parent_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L855) 把 `DeviceClass::realize` 换成 [**virtio_pci_dc_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2490)，同时把原来的 `pci_qdev_realize()` 存进 `vpciklass->parent_dc_realize`。因此它并没有丢掉父类逻辑：调用完 **virtio_pci_dc_realize()** 后再调用 `parent_dc_realize()` 回到 **pci_qdev_realize()**
+- [**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272) 最后调用 `k->realize(proxy, errp)`，即具体设备注册在 **VirtioPCIClass** 上的回调
 
-所以这一层的调用顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `VirtioPCIClass::realize`。
+所以这一层的调用顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `VirtioPCIClass::realize`
 
 ##### TYPE_VIRTIO_NET_PCI
 
-这层的 class_init 把 `VirtioPCIClass::realize` 设为 **virtio_net_pci_realize()**：
+这一层的 class_init 把 `VirtioPCIClass::realize` 设为 [**virtio_net_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L49)：
 
 ```c
 static const VirtioPCIDeviceTypeInfo virtio_net_pci_info = {
@@ -2521,19 +2523,18 @@ static void virtio_net_pci_class_init(ObjectClass *klass, void *data)
 }
 ```
 
-因此，最终 `virtio-net-pci`的实例化顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `virtio_net_pci_realize()`。
+因此，最终 `virtio-net-pci` 的实例化顺序是 `device_set_realized()` → `virtio_pci_dc_realize()` → `pci_qdev_realize()` → `virtio_pci_realize()` → `virtio_net_pci_realize()`
 
 #### TYPE_VIRTIO_NET设备
 
-对于内嵌的TYPE_VIRTIO_NET设备，其类型链为 **TYPE_VIRTIO_NET** → **TYPE_VIRTIO_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。同样的，有多个层级以不同方式参与，这里同样进行逐层分析。
+对于内嵌的 TYPE_VIRTIO_NET 设备，其类型链为 **TYPE_VIRTIO_NET** → **TYPE_VIRTIO_DEVICE** → **TYPE_DEVICE** → **TYPE_OBJECT**。下面逐层分析其注册逻辑
 
 ##### TYPE_VIRTIO_DEVICE
-
-这层的class_init把 `DeviceClass::realize` 设为 [**virtio_device_realize()**]()
 
 ```c
 static const TypeInfo virtio_device_info = {
     .name = TYPE_VIRTIO_DEVICE,
+    .parent = TYPE_DEVICE,
     ...
     .class_init = virtio_device_class_init,
     ...
@@ -2541,16 +2542,18 @@ static const TypeInfo virtio_device_info = {
 
 static void virtio_device_class_init(ObjectClass *klass, void *data)
 {
-    ...
+    /* Set the default value here. */
+    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = virtio_device_realize;
     ...
 }
 
+
 static void virtio_device_realize(DeviceState *dev, Error **errp)
 {
-    ...
+    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(dev);
     ...
     if (vdc->realize != NULL) {
@@ -2564,9 +2567,13 @@ static void virtio_device_realize(DeviceState *dev, Error **errp)
 }
 ```
 
+可以看到，TYPE_VIRTIO_DEVICE 会将 `DeviceClass::realize` 设为 [**virtio_device_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L3738)
+
+**virtio_device_realize** 会完成一些通用 VIRTIO 实例化工作，中间会调用 `vdc->realize()`，把控制权交给具体设备
+
 ##### TYPE_VIRTIO_NET
 
-这层的class_init把 `VirtioDeviceClass::realize` 设为 [**virtio_device_realize()**]()
+这一层的 class_init 把 `VirtioDeviceClass::realize` 设为 [**virtio_net_device_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L3656)：
 
 ```c
 static const TypeInfo virtio_net_info = {
@@ -2578,7 +2585,7 @@ static const TypeInfo virtio_net_info = {
 
 static void virtio_net_class_init(ObjectClass *klass, void *data)
 {
-    ...
+    DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
     ...
     vdc->realize = virtio_net_device_realize;
@@ -2586,11 +2593,16 @@ static void virtio_net_class_init(ObjectClass *klass, void *data)
 }
 ```
 
+
+因此，最终TYPE_VIRTIO_NET设备的实例化顺序是 `device_set_realized()` → `virtio_device_realize()`  → `virtio_net_device_realize()`
+
 ### 回调逻辑
 
-#### device_set_realized
+#### virtio-net-pci设备
 
-[**device_set_realized()**]()整个流程的入口，也是设备 `realized` 属性的 setter：`value` 为 `true` 表示实例化，即将设备从创建转换为真正可以工作；`false` 则表示反实例化，如下所示：
+##### device_set_realized
+
+[**device_set_realized()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L470) 是整个流程的入口，也是设备 `realized` 属性的 setter：`value` 为 `true` 表示实例化，即将设备从"创建"状态转换为真正可以工作的状态；`false` 则表示反实例化，如下所示
 
 ```c
 //#0  device_set_realized (obj=0x555557d608f0, value=true, errp=0x7fffffffd4e0)
@@ -2686,11 +2698,11 @@ static void device_set_realized(Object *obj, bool value, Error **errp)
 }
 ```
 
-可以看到，它基于 `dev->realized` 保证只在状态真正变化时才执行。核心逻辑是完成必要的检查后，调用 `dc->realize()` 完成具体设备自己的实例化逻辑，然后完成相关的通知、注册和复位逻辑，并最终更新 `dev->realized` 完成状态更新
+可以看到，其基于 `dev->realized` 保证只在状态真正变化时才执行。实例化分支的脉络是：先做热插拔、migratable 等检查，若设备还没有父对象则先挂到 `/unattached` 下，并调用 hotplug handler 的 pre_plug；然后调用 `dc->realize()` 完成具体设备自己的实例化逻辑，这是整个流程的核心；随后依次完成相关的通知（DEVICE_LISTENER_CALL）、vmstate 注册、子总线 realize、hotplug handler 的 plug 等；最后才把 `dev->realized` 置为 `true` 完成状态更新。由于回调链最内层的 virtio_net_pci_realize() 会递归调用 qdev_realize() 实例化内嵌的 vdev，因此这个函数在启动过程中实际上会进入两次
 
-#### virtio_pci_dc_realize
+##### virtio_pci_dc_realize
 
-[**virtio_pci_dc_realize()**]()是TYPE_VIRTIO_PCI类型通过**device_class_set_parent_realize()**在TYPE_PCI_DEVICE注册的realize函数前插入的realize函数，应当是处理TYPE_VIRTIO_PCI特有的逻辑，如下所示：
+[**virtio_pci_dc_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2490) 是 TYPE_VIRTIO_PCI 通过 [**device_class_set_parent_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L855) 插在 TYPE_PCI_DEVICE 注册的 realize 函数之前的回调，负责处理 TYPE_VIRTIO_PCI 特有的逻辑，如下所示
 
 ```c
 //#0  virtio_pci_dc_realize (qdev=0x555557d608f0, errp=0x7fffffffd2b0)
@@ -2743,11 +2755,13 @@ static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
 }
 ```
 
-可以看到，其会根据TYPE_VIRTIO_PCI数据结构(VirtIOPCIProxy)的预设标志位设置TYPE_PCI_DEVICE数据结构(PCIDevice) `cap_present` 字段，紧接着调用被替换掉的，原始TYPE_PCI_DEVICE注册的realize函数，即 **pci_qdev_realize()**。由于其他设备并不会使用该设置，但**pci_qdev_realize()**中需要处理该字段，因此这个实例函数必须插入在**pci_qdev_realize()**之前，从而在其之前执行。
+可以看到，其会根据 VirtIOPCIProxy 的 `flags` 判断是否为 PCIe 设备：若没有设置 `VIRTIO_PCI_FLAG_DISABLE_PCIE`（对应 `x-disable-pcie` 属性，默认关闭）且 modern 模式开启（`disable-modern` 默认为 false），就把 PCIDevice 的 `cap_present` 置上 `QEMU_PCI_CAP_EXPRESS`；紧接着调用 `parent_dc_realize()`，即被替换掉的、原始由 TYPE_PCI_DEVICE 注册的 realize 函数 **pci_qdev_realize()**
 
-#### pci_qdev_realize
+之所以要抢在 **pci_qdev_realize()** 之前设置该标志，是因为 `virtio-net-pci` 同时实现了 `INTERFACE_PCIE_DEVICE` 和 `INTERFACE_CONVENTIONAL_PCI_DEVICE` 两个接口（见前面的 `generic_type_info`），属于"混合"设备：**pci_qdev_realize()** 只会为纯 PCIe 设备自动置位 `QEMU_PCI_CAP_EXPRESS`，混合设备需要自行维护。而 **pci_qdev_realize()** 内部调用 `do_pci_register_device()` → `pci_config_alloc()` 时，会通过 [**pci_config_size()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/hw/pci/pci_device.h#L198) 读取该标志来决定分配 256 字节还是 4KB 的配置空间，因此这一步必须在其之前完成
 
-[**pci_qdev_realize()**]()所有 PCI 设备共用的 realize 函数，由 **TYPE_PCI_DEVICE** 注册，负责与具体设备无关的通用 PCI 工作，逻辑如下：
+##### pci_qdev_realize
+
+[**pci_qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2031) 是所有 PCI 设备共用的 realize 函数，由 **TYPE_PCI_DEVICE** 注册，负责与具体设备无关的通用 PCI 工作，逻辑如下
 
 ```c
 //#0  pci_qdev_realize (qdev=0x555557d608f0, errp=0x7fffffffd2b0)
@@ -2829,11 +2843,11 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
 }
 ```
 
-可以看到，其在进行必要的检查后，会首先完成 `cap_present` 设备类型能力的初始化；然后调用[**do_pci_register_device()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L1139) 将其真正注册，即分配**AddressSpace**和配置空间等资源并挂入总线；接着调用 `pc->realize` 完成设备剩余资源的分配和设置；最后调用[**pci_set_power()**]()使能设备，使guest可见设备资源并进行初始化。
+可以看到，其在进行必要的检查（acpi-index、romsize）后，会首先根据设备实现的接口初始化 `cap_present`；然后调用 [**do_pci_register_device()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L1139) 将其真正注册，即在总线上分配 devfn、创建 bus master 的 **AddressSpace** 与配置空间，并挂入 `bus->devices[]`；接着调用 `pc->realize` 完成具体设备的工作；最后调用 [**pci_set_power()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2814) 给设备上电，即置位 `has_power` 并按 PCI 命令寄存器刷新 BAR 映射。不过此时命令寄存器尚未使能，BAR 要等 guest 驱动使能后才会真正映射进地址空间
 
-#### virtio_pci_realize
+##### virtio_pci_realize
 
-[**virtio_pci_realize()**]() 则是由 **TYPE_VIRTIO_PCI** 注册，负责所有 virtio-pci 传输层共有的实例化工作，如下所示：
+[**virtio_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2272) 则是由 **TYPE_VIRTIO_PCI** 注册，负责所有 virtio-pci 传输层共有的实例化工作，如下所示
 
 ```c
 //#0  virtio_pci_realize (pci_dev=0x555557d608f0, errp=0x7fffffffd1f0)
@@ -2928,11 +2942,11 @@ static void virtio_pci_realize(PCIDevice *pci_dev, Error **errp)
 }
 ```
 
-可以看到，其主要的工作则是将BAR布局等信息提前追背后，然后等待 `k->realize()` 完成具体设备的后续资源分配
+可以看到，其主要工作是确定 BAR 的布局，并随后在真正具体设备实例化 `VirtioPCIClass::realize()` 中完成相关资源的分配
 
-#### virtio_net_pci_realize
+##### virtio_net_pci_realize
 
-[**virtio_net_pci_realize()**]()则是最后的回调函数,其逻辑非常简单，即触发设备真正的virtio网卡设备的实例化，如下所示：
+[**virtio_net_pci_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-net-pci.c#L49) 则是整条回调链的最后一环，其逻辑非常简单，即触发真正的 virtio 网卡设备的实例化，如下所示
 
 ```c
 //#0  virtio_net_pci_realize (vpci_dev=0x555557d608f0, errp=0x7fffffffd1f0)
@@ -2994,3 +3008,11 @@ static void virtio_net_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
     qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
 }
 ```
+
+可以看到，其主要围绕内嵌的 TYPE_VIRTIO_NET 设备展开，核心就是调用 [**qdev_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/core/qdev.c#L280) 置位 vdev 的 `realized` 属性。于是流程再次进入 **device_set_realized()**，只是这次对象换成了 TYPE_VIRTIO_NET
+
+#### TYPE_VIRTIO_NET设备
+
+##### virtio_device_realize
+
+##### virtio_net_device_realize
