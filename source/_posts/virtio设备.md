@@ -2542,8 +2542,7 @@ static const TypeInfo virtio_device_info = {
 
 static void virtio_device_class_init(ObjectClass *klass, void *data)
 {
-    /* Set the default value here. */
-    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
+    ...
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = virtio_device_realize;
@@ -2698,7 +2697,7 @@ static void device_set_realized(Object *obj, bool value, Error **errp)
 }
 ```
 
-可以看到，其基于 `dev->realized` 保证只在状态真正变化时才执行。实例化分支的脉络是：先做热插拔、migratable 等检查，若设备还没有父对象则先挂到 `/unattached` 下，并调用 hotplug handler 的 pre_plug；然后调用 `dc->realize()` 完成具体设备自己的实例化逻辑，这是整个流程的核心；随后依次完成相关的通知（DEVICE_LISTENER_CALL）、vmstate 注册、子总线 realize、hotplug handler 的 plug 等；最后才把 `dev->realized` 置为 `true` 完成状态更新。由于回调链最内层的 virtio_net_pci_realize() 会递归调用 qdev_realize() 实例化内嵌的 vdev，因此这个函数在启动过程中实际上会进入两次
+可以看到，其基于 `dev->realized` 保证只在状态真正变化时才执行。核心逻辑是完成必要的检查后，调用 `dc->realize()` 完成具体设备自己的实例化逻辑，然后完成相关的通知、注册和复位逻辑，并最终更新 `dev->realized` 完成状态更新
 
 ##### virtio_pci_dc_realize
 
@@ -2755,9 +2754,9 @@ static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
 }
 ```
 
-可以看到，其会根据 VirtIOPCIProxy 的 `flags` 判断是否为 PCIe 设备：若没有设置 `VIRTIO_PCI_FLAG_DISABLE_PCIE`（对应 `x-disable-pcie` 属性，默认关闭）且 modern 模式开启（`disable-modern` 默认为 false），就把 PCIDevice 的 `cap_present` 置上 `QEMU_PCI_CAP_EXPRESS`；紧接着调用 `parent_dc_realize()`，即被替换掉的、原始由 TYPE_PCI_DEVICE 注册的 realize 函数 **pci_qdev_realize()**
+可以看到，其会根据 **TYPE_VIRTIO_PCI** 的 `flags` 判断是否为 PCIe 设备并需要设置 `cap_present` 字段；紧接着调用 `parent_dc_realize()`，即被替换掉的、原始由 TYPE_PCI_DEVICE 注册的 realize 函数 **pci_qdev_realize()**。
 
-之所以要抢在 **pci_qdev_realize()** 之前设置该标志，是因为 `virtio-net-pci` 同时实现了 `INTERFACE_PCIE_DEVICE` 和 `INTERFACE_CONVENTIONAL_PCI_DEVICE` 两个接口（见前面的 `generic_type_info`），属于"混合"设备：**pci_qdev_realize()** 只会为纯 PCIe 设备自动置位 `QEMU_PCI_CAP_EXPRESS`，混合设备需要自行维护。而 **pci_qdev_realize()** 内部调用 `do_pci_register_device()` → `pci_config_alloc()` 时，会通过 [**pci_config_size()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/include/hw/pci/pci_device.h#L198) 读取该标志来决定分配 256 字节还是 4KB 的配置空间，因此这一步必须在其之前完成
+由于其他设备并没有该逻辑，但 **pci_qdev_realize()** 中依赖该字段进行相关 PCIe 设置，因此这个实例函数必须插入在 **pci_qdev_realize()** 之前从而优先完成执行。
 
 ##### pci_qdev_realize
 
@@ -2806,22 +2805,7 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
     PCIDevice *pci_dev = (PCIDevice *)qdev;
     PCIDeviceClass *pc = PCI_DEVICE_GET_CLASS(pci_dev);
     ObjectClass *klass = OBJECT_CLASS(pc);
-    Error *local_err = NULL;
-    bool is_default_rom;
-    uint16_t class_id;
     ...
-    /* initialize cap_present for pci_is_express() and pci_config_size(),
-     * Note that hybrid PCIs are not set automatically and need to manage
-     * QEMU_PCI_CAP_EXPRESS manually */
-    if (object_class_dynamic_cast(klass, INTERFACE_PCIE_DEVICE) &&
-       !object_class_dynamic_cast(klass, INTERFACE_CONVENTIONAL_PCI_DEVICE)) {
-        pci_dev->cap_present |= QEMU_PCI_CAP_EXPRESS;
-    }
-
-    if (object_class_dynamic_cast(klass, INTERFACE_CXL_DEVICE)) {
-        pci_dev->cap_present |= QEMU_PCIE_CAP_CXL;
-    }
-
     pci_dev = do_pci_register_device(pci_dev,
                                      object_get_typename(OBJECT(qdev)),
                                      pci_dev->devfn, errp);
@@ -2843,7 +2827,7 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
 }
 ```
 
-可以看到，其在进行必要的检查（acpi-index、romsize）后，会首先根据设备实现的接口初始化 `cap_present`；然后调用 [**do_pci_register_device()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L1139) 将其真正注册，即在总线上分配 devfn、创建 bus master 的 **AddressSpace** 与配置空间，并挂入 `bus->devices[]`；接着调用 `pc->realize` 完成具体设备的工作；最后调用 [**pci_set_power()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2814) 给设备上电，即置位 `has_power` 并按 PCI 命令寄存器刷新 BAR 映射。不过此时命令寄存器尚未使能，BAR 要等 guest 驱动使能后才会真正映射进地址空间
+可以看到，其首先调用 [**do_pci_register_device()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L1139) 将其真正注册，即在总线上分配 devfn、创建 bus master 的 **AddressSpace** 与配置空间并挂入 `bus->devices[]` 等；然后调用 `pc->realize` 完成具体设备的工作；最后调用 [**pci_set_power()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/pci/pci.c#L2814) 给设备上电，从而后续驱动可以识别到设备
 
 ##### virtio_pci_realize
 
@@ -3022,11 +3006,7 @@ static void virtio_device_realize(DeviceState *dev, Error **errp)
 {
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(dev);
-    Error *err = NULL;
-
-    /* Devices should either use vmsd or the load/save methods */
-    assert(!vdc->vmsd || !vdc->load);
-
+    ...
     if (vdc->realize != NULL) {
         vdc->realize(dev, &err);
         if (err != NULL) {
@@ -3047,6 +3027,8 @@ static void virtio_device_realize(DeviceState *dev, Error **errp)
     memory_listener_register(&vdev->listener, vdev->dma_as);
 }
 ```
+
+
 
 ##### virtio_net_device_realize
 
@@ -3085,46 +3067,10 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
     if (n->net_conf.speed >= 0) {
         n->host_features |= (1ULL << VIRTIO_NET_F_SPEED_DUPLEX);
     }
-
-    if (n->failover) {
-        n->primary_listener.hide_device = failover_hide_primary_device;
-        qatomic_set(&n->failover_primary_hidden, true);
-        device_listener_register(&n->primary_listener);
-        migration_add_notifier(&n->migration_state,
-                               virtio_net_migration_state_notifier);
-        n->host_features |= (1ULL << VIRTIO_NET_F_STANDBY);
-    }
-
+    ...
     virtio_net_set_config_size(n, n->host_features);
     virtio_init(vdev, VIRTIO_ID_NET, n->config_size);
-
-    /*
-     * We set a lower limit on RX queue size to what it always was.
-     * Guests that want a smaller ring can always resize it without
-     * help from us (using virtio 1 and up).
-     */
-    if (n->net_conf.rx_queue_size < VIRTIO_NET_RX_QUEUE_MIN_SIZE ||
-        n->net_conf.rx_queue_size > VIRTQUEUE_MAX_SIZE ||
-        !is_power_of_2(n->net_conf.rx_queue_size)) {
-        error_setg(errp, "Invalid rx_queue_size (= %" PRIu16 "), "
-                   "must be a power of 2 between %d and %d.",
-                   n->net_conf.rx_queue_size, VIRTIO_NET_RX_QUEUE_MIN_SIZE,
-                   VIRTQUEUE_MAX_SIZE);
-        virtio_cleanup(vdev);
-        return;
-    }
-
-    if (n->net_conf.tx_queue_size < VIRTIO_NET_TX_QUEUE_MIN_SIZE ||
-        n->net_conf.tx_queue_size > virtio_net_max_tx_queue_size(n) ||
-        !is_power_of_2(n->net_conf.tx_queue_size)) {
-        error_setg(errp, "Invalid tx_queue_size (= %" PRIu16 "), "
-                   "must be a power of 2 between %d and %d",
-                   n->net_conf.tx_queue_size, VIRTIO_NET_TX_QUEUE_MIN_SIZE,
-                   virtio_net_max_tx_queue_size(n));
-        virtio_cleanup(vdev);
-        return;
-    }
-
+    ...
     n->max_ncs = MAX(n->nic_conf.peers.queues, 1);
 
     /*
@@ -3167,68 +3113,13 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
     }
 
     n->ctrl_vq = virtio_add_queue(vdev, 64, virtio_net_handle_ctrl);
-    qemu_macaddr_default_if_unset(&n->nic_conf.macaddr);
-    memcpy(&n->mac[0], &n->nic_conf.macaddr, sizeof(n->mac));
-    n->status = VIRTIO_NET_S_LINK_UP;
-    qemu_announce_timer_reset(&n->announce_timer, migrate_announce_params(),
-                              QEMU_CLOCK_VIRTUAL,
-                              virtio_net_announce_timer, n);
-    n->announce_timer.round = 0;
-
-    if (n->netclient_type) {
-        /*
-         * Happen when virtio_net_set_netclient_name has been called.
-         */
-        n->nic = qemu_new_nic(&net_virtio_info, &n->nic_conf,
+    ...
+    /*
+     * Happen when virtio_net_set_netclient_name has been called.
+     */
+    n->nic = qemu_new_nic(&net_virtio_info, &n->nic_conf,
                               n->netclient_type, n->netclient_name,
                               &dev->mem_reentrancy_guard, n);
-    } else {
-        n->nic = qemu_new_nic(&net_virtio_info, &n->nic_conf,
-                              object_get_typename(OBJECT(dev)), dev->id,
-                              &dev->mem_reentrancy_guard, n);
-    }
-
-    for (i = 0; i < n->max_queue_pairs; i++) {
-        n->nic->ncs[i].do_not_pad = true;
-    }
-
-    peer_test_vnet_hdr(n);
-    if (peer_has_vnet_hdr(n)) {
-        for (i = 0; i < n->max_queue_pairs; i++) {
-            qemu_using_vnet_hdr(qemu_get_subqueue(n->nic, i)->peer, true);
-        }
-        n->host_hdr_len = sizeof(struct virtio_net_hdr);
-    } else {
-        n->host_hdr_len = 0;
-    }
-
-    qemu_format_nic_info_str(qemu_get_queue(n->nic), n->nic_conf.macaddr.a);
-
-    n->vqs[0].tx_waiting = 0;
-    n->tx_burst = n->net_conf.txburst;
-    virtio_net_set_mrg_rx_bufs(n, 0, 0, 0);
-    n->promisc = 1; /* for compatibility */
-
-    n->mac_table.macs = g_malloc0(MAC_TABLE_ENTRIES * ETH_ALEN);
-
-    n->vlans = g_malloc0(MAX_VLAN >> 3);
-
-    nc = qemu_get_queue(n->nic);
-    nc->rxfilter_notify_enabled = 1;
-
-   if (nc->peer && nc->peer->info->type == NET_CLIENT_DRIVER_VHOST_VDPA) {
-        struct virtio_net_config netcfg = {};
-        memcpy(&netcfg.mac, &n->nic_conf.macaddr, ETH_ALEN);
-        vhost_net_set_config(get_vhost_net(nc->peer),
-            (uint8_t *)&netcfg, 0, ETH_ALEN, VHOST_SET_CONFIG_TYPE_FRONTEND);
-    }
-    QTAILQ_INIT(&n->rsc_chains);
-    n->qdev = dev;
-
-    net_rx_pkt_init(&n->rx_pkt);
-
-    if (virtio_has_feature(n->host_features, VIRTIO_NET_F_RSS)) {
-        virtio_net_load_ebpf(n, errp);
-    }
+    ...
 }
 ```
