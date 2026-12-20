@@ -3514,7 +3514,7 @@ static void virtio_pci_device_plugged(DeviceState *d, Error **errp)
 
 ##### virtio_net_device_realize
 
-[**virtio_net_device_realize()**]()
+[**virtio_net_device_realize()**]() 则是完成具体的 TYPE_VIRTIO_NET 设备的实例化，即将设备设置为一个可工作的 virtio net设备，包括设置相关的host feature bits，配置内存布局，初始化virtio以及真正关联前后端 `NetClientState` 等，如下所示
 
 ```c
 static void virtio_net_device_realize(DeviceState *dev, Error **errp)
@@ -3605,3 +3605,11 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
     ...
 }
 ```
+
+可以看到，其首先根据初始化的TYPE_VIRTIO_NET结构体，完成TYPE_VIRTIO_NET的支持的host features的设置，并最终 和前面 TYPE_VIRTIO_DEVICE 取交集的暴露给guest
+
+其次，调用 [**virtio_init()**]() 初始化 virtio 所需的相关数据结构。
+
+然后，会调用 [**virtio_net_add_queue()**]() 创建相关的virtqueue，用于控制面和数据面的信息通道创建
+
+最后，则是调用 [**qemu_new_nic()**]() 创建前端的 `NetClientState` 并和后端的 peer 进行关联
