@@ -3043,3 +3043,171 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
 4. **关联前后端**：最后调用 [**qemu_new_nic()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/net/net.c#L323) 创建前端网卡对象 `NICState` 及其 `NetClientState` 数组，并按照 `n->nic_conf.peers` 与后端节点互设 `peer`，至此前后端完成关联。
 
 至此，从命令行参数解析到 `virtio-net-pci` 设备实例化的完整链路已经梳理完毕：命令行参数与 QMP 请求经 visitor 解析为 **struct Netdev** 后创建后端节点；前端设备经 QOM 的 `instance_init` 与属性解析逐步构建，并在属性解析中完成后端关联；最终 `device_set_realized()` 沿类型链逐层回调到 [**virtio_net_device_realize()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L3656)，完成 virtqueue 创建与前后端绑定。此后 guest 驱动即可通过 virtqueue 收发报文，由[数据结构](#数据结构)一节提到的 `receive`/`receive_iov` 回调在前后端之间投递数据。
+
+# 设备使能过程
+
+上一节结束时，`virtio_net_device_realize()` 已经创建了 `VirtIODevice`、virtqueue 和后端关联，从 QEMU 的角度看，设备模型已经完整。但此时 guest 还没有参与进来：设备处于复位状态，`device_status` 为 0，队列没有使能，guest 也尚未告诉 QEMU 自己支持哪些特性、vring 位于何处以及哪些队列可以工作。换句话说，QEMU 只是准备好了设备，真正把这份模型“交给” guest 使用的是 virtio 规范定义的设备初始化过程。
+
+[virtio standard 3.1.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-1560001) 规定了一条由 guest 驱动主导的初始化顺序：复位设备、声明自己能够驱动它、协商特性、请求设备确认特性、准备 virtqueue，最后声明一切就绪。每一步都通过 `device_status` 或传输层的公共配置结构体现出来，QEMU 则在对应的写入点完成校验、保存状态或者提交队列。这里以 modern virtio-pci 上的 virtio-net 为例，guest 侧参考 Linux 6.9-rc2，QEMU 侧参考 9.0.0-rc2，整体调用关系如下所示。
+
+![modern virtio-pci 使能总览时序：guest 按状态位推进，QEMU 在关键写入点完成校验、队列提交与运行态切换](设备使能时序.svg)
+
+## 状态位决定使能顺序
+
+guest 与设备之间最外层的进度约定是 `device_status`。它不是一组互斥的状态枚举，而是按位累加的阶段标记：驱动每完成一个阶段，就在当前值上把对应位置 1；复位则直接写入 0。常用状态位如下：
+
+| 状态位 | 值 | 设置者 | 含义 |
+| --- | --- | --- | --- |
+| `ACKNOWLEDGE` | `0x01` | guest 驱动 | 驱动已经确认能看到这台设备 |
+| `DRIVER` | `0x02` | guest 驱动 | 驱动知道自己该如何驱动这台设备 |
+| `DRIVER_OK` | `0x04` | guest 驱动 | 初始化完成，驱动可以开始通知队列 |
+| `FEATURES_OK` | `0x08` | guest 写，设备确认 | guest 写出的特性集合已经被设备接受 |
+| `FAILED` | `0x80` | guest 驱动 | 初始化失败，驱动不会继续使用设备 |
+| `NEEDS_RESET` | `0x40` | 设备 | 设备要求驱动复位后再继续，可选 |
+
+因此，正常路径上的状态值会从 `0x00` 依次变成 `0x01`、`0x03` 和 `0x0B`，最后在置上 `DRIVER_OK` 后成为 `0x0F`。这些值是按位累加的结果，并不是“第几个阶段”的编号；如果设备额外报告 `NEEDS_RESET`，数值还会不同。`FAILED` 也不是正常序列中的下一阶段，它只是告诉驱动初始化已经终止，此后继续读写设备没有意义。
+
+![设备初始化状态流：复位、ACK、DRIVER、特性确认、设备探测与 DRIVER_OK，以及失败时置 FAILED 的分支](设备使能状态流.svg)
+
+这些位中，`FEATURES_OK` 的处理最特殊。guest 写入该位并不等于设备已经同意，规范要求 guest 在写完后重新读取 `device_status`，确认设备仍然保留了这个位；如果读回的值没有 `FEATURES_OK`，就说明设备拒绝刚才协商出的特性组合。`DRIVER_OK` 则是另一个方向的界线：在它之前，guest 仍在准备设备和队列；从它开始，设备才可以合理地假设通知路径已经建立。`FAILED` 用来给失败收尾，写入它并不要求设备回滚已经完成的配置；若要重新开始，仍然必须先执行一次真正的复位。
+
+## 从 PCI probe 到复位、ACK 与 DRIVER
+
+guest 看到的设备首先是一个 PCI function，然后才是一个 virtio 设备。Linux 中的 [**virtio_pci_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_common.c) 是 PCI 驱动侧的入口：它先调用 `pci_enable_device()` 打开 PCI 设备的 I/O 和内存空间，再通过 [**virtio_pci_modern_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c) 解析 virtio PCI capability，把 common、notify、device 等配置区域映射进来，随后调用 `pci_set_master()` 允许设备发起 DMA，最后才用 `register_virtio_device()` 把这台 PCI 设备注册成 virtio 总线上的设备。到这里为止，guest 只完成了“访问设备寄存器”的准备，还没有进入 virtio 的状态协商。
+
+[**register_virtio_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c) 负责给新设备一个确定的起点。它会先复位设备，再写入 `ACKNOWLEDGE`，最后才调用 `device_add()` 让总线框架去匹配 virtio 驱动：
+
+```c
+/* We always start by resetting the device, in case a previous
+ * driver messed it up.  This also tests that code path a little. */
+virtio_reset_device(dev);
+
+/* Acknowledge that we've seen the device. */
+virtio_add_status(dev, VIRTIO_CONFIG_S_ACKNOWLEDGE);
+
+/*
+ * device_add() causes the bus infrastructure to look for a matching
+ * driver.
+ */
+err = device_add(&dev->dev);
+```
+
+这里的复位不是可有可无的礼节。上一次驱动退出、虚拟机快照恢复或者设备被重新绑定之后，`device_status`、guest 特性和队列状态都可能留下旧值；把 `device_status` 写成 0，相当于双方重新从同一起点开始。对 modern virtio-pci 来说，Linux 的 `vp_reset()` 写 0 之后还会轮询读取 `device_status`，直到读回 0 才继续；这样既确认复位已经生效，也把此前可能还在路上的设备写操作冲刷干净。随后写入的 `ACKNOWLEDGE` 才是在这个干净状态上迈出的第一步。
+
+QEMU 侧把这些写入统一收在 [**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c) 的 `VIRTIO_PCI_COMMON_STATUS` 分支中。如果只看和复位、运行态有关的部分，处理逻辑是：
+
+```c
+case VIRTIO_PCI_COMMON_STATUS:
+    if (!(val & VIRTIO_CONFIG_S_DRIVER_OK)) {
+        virtio_pci_stop_ioeventfd(proxy);
+    }
+
+    virtio_set_status(vdev, val & 0xFF);
+
+    if (val & VIRTIO_CONFIG_S_DRIVER_OK) {
+        virtio_pci_start_ioeventfd(proxy);
+    }
+
+    if (vdev->status == 0) {
+        virtio_pci_reset(DEVICE(proxy));
+    }
+    break;
+```
+
+这里先由 `virtio_set_status()` 处理阶段语义，再由传输层根据 `DRIVER_OK` 启停 ioeventfd，最后检查 `vdev->status` 是否已经变成 0。写入 0 时，[**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c) 会通过 `virtio_bus_reset()` 调用 [**virtio_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c)，后者再调用设备类的 `reset` 回调；同时，virtio-pci 自己也会清空 `proxy->vqs[]` 中的地址、大小和 `enabled` 标志。对 virtio-net 来说，设备类的 `reset` 就是 `virtio_net_reset()`；对通用 virtio 设备来说，`guest_features`、`queue_sel`、`started` 等状态也在这里归零。也就是说，guest 的一个 status 写 0，会沿着“virtio-pci 传输层 → virtio 核心 → 具体设备”一路向下传播。
+
+`device_add()` 之后，virtio 总线匹配到 `virtio_net` 驱动，调用的是另一个 probe 入口 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c)。它做的第一件事是写入 `DRIVER`，然后才开始读取设备特性。于是复位、ACK、DRIVER 虽然看起来都属于初始化，实际上分属两个阶段：复位和 ACK 发生在 virtio 设备注册期间，DRIVER 发生在 virtio 总线 probe 期间，三者都不是 `virtnet_probe()` 里的设备私有动作。
+
+## 特性协商：写特性位，再确认 FEATURES_OK
+
+`device_status` 只说明初始化进行到了哪一步，真正决定双方如何工作的，是另一组 64 位特性位。modern virtio-pci 通过 common 配置区的 `device_feature_select` / `device_feature` 向 guest 暴露设备特性，guest 则通过 `guest_feature_select` / `guest_feature` 写回自己选择的特性。一次完整的协商包含两个动作：先把双方都支持的 feature 写回设备，再写 `FEATURES_OK` 请求设备确认这组特性。
+
+Linux 的 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c) 把前半段拆成读取、求交和写回三步。驱动从设备读回 `device_features`，再根据自己注册的 `feature_table` 得到驱动支持集，二者求交后得到 `dev->features`；传输特性会被额外保留，以便交给 virtio-pci 处理。随后 `finalize_features` 回调负责真正写入 guest 特性：在 virtio-pci 中，[**vp_finalize_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c) 会让 virtio-ring 和 virtio-pci 再筛选一次特性，检查 `VIRTIO_F_VERSION_1` 以及公共配置区长度，最后把结果写进 guest 特性寄存器。相关调用顺序大致如下：
+
+```c
+/* We have a driver! */
+virtio_add_status(dev, VIRTIO_CONFIG_S_DRIVER);
+
+/* Figure out what features the device supports. */
+device_features = dev->config->get_features(dev);
+...
+dev->features = driver_features & device_features;
+...
+err = dev->config->finalize_features(dev);
+...
+err = virtio_features_ok(dev);
+```
+
+在写 `FEATURES_OK` 之前，Linux 还允许设备驱动先看一眼协商结果，这就是 `virtio_driver::validate` 回调。它可以因为设备提供的实际参数不合法而删掉某个特性，然后重新写一遍 guest 特性。virtio-net 的 `virtnet_validate()` 就会做这种事：如果设备给出的 MTU 小于最小值，就清掉 `VIRTIO_NET_F_MTU`；如果没有 MAC 特性却声明了 `VIRTIO_NET_F_STANDBY`，也会把 standby 去掉。因此，`drv->validate()` 是 guest 在请求最终确认前的最后一次自我修正。
+
+[**virtio_features_ok()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c) 负责后半段：先用 `virtio_add_status()` 置上 `FEATURES_OK`，再立即读取 `device_status`，只有读到该位仍然存在才返回成功。它之所以不信任写操作本身，是因为 QEMU 对 `FEATURES_OK` 的处理是一次有条件的接受。公共配置的 status 写最终会进入 [**virtio_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c)，其中的关键判断是：
+
+```c
+if (virtio_vdev_has_feature(vdev, VIRTIO_F_VERSION_1)) {
+    if (!(vdev->status & VIRTIO_CONFIG_S_FEATURES_OK) &&
+        val & VIRTIO_CONFIG_S_FEATURES_OK) {
+        int ret = virtio_validate_features(vdev);
+
+        if (ret) {
+            return ret;
+        }
+    }
+}
+...
+vdev->status = val;
+```
+
+当 `FEATURES_OK` 从无到有时，QEMU 会调用 `virtio_validate_features()`。它先检查通用约束，例如 host 支持 `VIRTIO_F_IOMMU_PLATFORM` 时 guest 不能把它丢掉；如果设备类注册了自己的 `validate_features`，再交给设备类判断。校验失败时，函数在给 `vdev->status` 赋值之前直接返回，而 `virtio_pci_common_write()` 并没有保存这个返回值，因此 QEMU 侧实际发生的结果就是“status 根本没有更新”。guest 再读回 `device_status` 时自然看不到 `FEATURES_OK`，Linux 会打印设备拒绝特性的错误并返回 `-ENODEV`，随后在 probe 的错误路径上追加 `FAILED`。
+
+这说明特性协商不是“guest 把想要的特性和 `FEATURES_OK` 一起写下去”这么简单。特性写入只是表达意愿，设备对特性组合的确认则是另一道检查；回读 `device_status` 是 guest 观察检查结果的唯一可靠方式。对于本文的 virtio-net，QEMU 并没有注册额外的 `validate_features` 回调，常见的失败更多来自通用约束或前面的驱动校验；但规范要求 guest 始终保留这次回读，驱动的实现也确实是这么做的。
+
+## 设备探测与 virtqueue 的两阶段配置
+
+只有 `FEATURES_OK` 被设备保留之后，`virtio_dev_probe()` 才会调用 `virtio_driver::probe`，在本文中就是 [**virtnet_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/net/virtio_net.c)。此时驱动才可以安全地读取设备配置空间中的 MAC、MTU、最大队列数等字段，并根据 `virtio_net` 自身的队列布局申请中断向量、寻找并初始化 virtqueue。guest 读到的设备配置来自 QEMU 中 `virtio_net_get_config()` 返回的内容，而队列的创建工作则要穿过 virtio core 的 `virtio_find_vqs()`，最终落到 virtio-pci 的 [**vp_modern_find_vqs()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c)。
+
+队列的准备并不是“写一个队列就立刻能收发”这么直接。对于每个队列，guest 需要先告诉设备 vring 的大小、descriptor / avail / used 三个环的地址以及使用的 MSI-X 向量；但所有这些字段都填好之后，队列仍然不能工作，guest 必须再写一次 `queue_enable` 才算正式提交。两者的分工可以概括为：
+
+| 阶段 | guest 驱动做什么 | QEMU virtio-pci 做什么 | 队列是否可用 |
+| --- | --- | --- | --- |
+| 配置队列 | 选择队列，写入队列大小、desc / avail / used 地址和中断向量 | 大小和向量更新到 vring 状态，三个环的地址先缓存在 `proxy->vqs[]` 中 | 否，`enabled` 仍为 0 |
+| 使能队列 | 确认所有队列都配置成功后，对每个队列写 `Q_ENABLE = 1` | 把缓存的地址写入 vring，置 `enabled = 1`，调用 `virtio_queue_enable()` | 是，此后出错一般只能复位 |
+
+这里的三个环地址是 guest 内存中的 DMA 地址，guest 在配置寄存器里写的是物理地址或 IOMMU 转换前的地址，QEMU 之后访问 vring 时再通过设备的 DMA 地址空间进行翻译。它们既不是 guest 内核的虚拟地址，也不是 QEMU 进程里的主机虚拟地址；驱动侧的 `struct virtqueue`、QEMU 侧的 `VirtQueue` 和配置空间里的三个寄存器值，是同一组 vring 在不同层的表示。
+
+Linux 在 [**vp_modern_find_vqs()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c) 中把“配置”和“使能”严格分成两步：先调用 `vp_find_vqs()` 为所有请求的队列完成大小、地址和中断向量的设置，并创建驱动侧的 `virtqueue`；等所有队列都成功后，才在函数末尾统一执行使能：
+
+```c
+/* Select and activate all queues. Has to be done last: once we do
+ * this, there's no way to go back except reset.
+ */
+list_for_each_entry(vq, &vdev->vqs, list)
+    vp_modern_set_queue_enable(&vp_dev->mdev, vq->index, true);
+```
+
+源码注释说得很直接：一旦开始使能，除了复位就没有退路，所以必须放到最后。这样安排的好处是，任何队列在大小、地址或向量阶段出错，都可以在还没有激活任何队列时返回错误；如果一边配置一边使能，前面的队列已经生效，后面的失败就会留下一个半初始化状态。对于支持 `VIRTIO_F_RING_RESET` 的设备，单个队列可以通过 queue reset 重新配置；在没有该特性或者尚未协商成功时，恢复手段只能是整体复位。
+
+QEMU 侧在 [**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c) 的 `VIRTIO_PCI_COMMON_Q_ENABLE` 分支里完成真正的提交：它用队列大小和缓存下来的三个地址调用 `virtio_queue_set_rings()`，把 `proxy->vqs[...].enabled` 置 1，再调用 `virtio_queue_enable()` 进入 virtio 核心，后者如果发现设备类实现了 `queue_enable` 回调就继续调用。对 virtio-net 来说，`virtio_net_queue_enable()` 主要服务于队列复位后的 vhost 队列重启，初次使能时 vhost 尚未启动，它通常直接返回；因此队列在这一刻已经“可以接收通知”，但数据面并没有因为 `Q_ENABLE` 就自动跑起来。
+
+## DRIVER_OK 与运行态边界
+
+当 `virtnet_probe()` 完成配置读取、队列准备和 netdevice 注册后，会调用 [**virtio_device_ready()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/include/linux/virtio_config.h)，把 `DRIVER_OK` 置入 `device_status`。设备驱动的 probe 可以自己做这一步，也可以交给 virtio 核心兜底：`virtio_dev_probe()` 在 `drv->probe()` 返回后会检查一次 `device_status`，如果还没有 `DRIVER_OK`，就替驱动调用 `virtio_device_ready()`。virtio-net 选择在 probe 中显式调用，并且从注册 netdevice 之前就开始持有 `rtnl_lock()`，直到写入 `DRIVER_OK` 并设置完队列对之后才释放。这样用户态即使马上尝试 `ip link set up`，也必须等 `DRIVER_OK` 和队列对状态先就位，才能进入 `ndo_open`。
+
+QEMU 对这个写入的处理已经出现在前面的 `VIRTIO_PCI_COMMON_STATUS` 分支里：它先通过 `virtio_set_status()` 把 `DRIVER_OK` 交给 virtio 核心，再由核心调用设备类的 `set_status`；virtio-net 的 `virtio_net_set_status()` 会继续进入 `virtio_net_vhost_status()`，检查是否配置了 vhost-net 后端、设备是否已经 `DRIVER_OK`、链路是否 up 以及 VM 是否正在运行，条件都满足时才启动 vhost。传输层随后调用 `virtio_pci_start_ioeventfd()`，把通知路径切换为 ioeventfd。这里的顺序说明了两件事：`DRIVER_OK` 是运行态切换的触发点，但它并不等于“所有数据面资源都已就绪”；vhost 是否启动取决于后端和链路状态，而不是只由这一个状态位决定。
+
+guest 侧的“设备已使能”和“网卡已经 up”也有明确间隔。`DRIVER_OK` 写入时，`virtnet_probe()` 还没有执行 `ndo_open`；网卡真正打开时才会进入 `virtnet_open()`，填充接收缓冲、开启 NAPI 并让队列开始处理报文。`DRIVER_OK` 的意义是初始化约定已经完成，驱动可以从这里开始向设备提交通知；设备也必须等到看到 `DRIVER_OK` 之后才主动向 guest 发通知。若把这两个时间点混在一起，就容易误以为 QEMU 收到 `DRIVER_OK` 后网卡就自动具备收发能力，实际上接收缓冲和队列对状态还依赖后续的打开流程。
+
+失败路径同样以状态位收尾。`FEATURES_OK` 被设备拒绝、驱动 `validate` 或 `probe` 返回错误时，Linux 在 `virtio_dev_probe()` 的错误分支中写入 `FAILED`，不会自动把设备重新初始化。若之后还要再试一次，驱动必须先写 `device_status = 0`，等待读回 0，再重新从 `ACKNOWLEDGE` 开始；这时的复位会清掉 QEMU 中已使能的队列和缓存的 guest 特性，避免下一次协商读到上一轮留下的状态。
+
+## 小结
+
+把上述过程按阶段收拢，可以得到 guest 与 QEMU 的对应关系：
+
+| 阶段 | guest 动作 | QEMU 响应 | 完成后的状态 |
+| --- | --- | --- | --- |
+| 复位 | 写 `device_status = 0`，等待读回 0 | transport reset → core reset → 设备 reset，清空队列状态 | `0x00` |
+| 确认与探测 | 写 ACK；virtio 总线 probe 时写 DRIVER | 记录状态，按需触发设备复位 | `0x03` |
+| 特性协商 | 读设备特性、写 guest 特性、校验并写 `FEATURES_OK`，回读确认 | `virtio_set_features()` 保存特性；`virtio_set_status()` 校验 `FEATURES_OK` | `0x0B` |
+| 设备探测 | 读设备配置，配置全部队列，再逐个写 `Q_ENABLE` | 缓存字段；在 `Q_ENABLE` 时提交 vring 地址并使能队列 | `0x0B` |
+| 运行态切换 | 写 `DRIVER_OK`，之后在 `ndo_open` 中填充接收缓冲 | 启动 ioeventfd，调用设备 `set_status`；vhost 按链路和 VM 状态决定 | `0x0F` |
+
+前文的“实例化设备”解决的是 QEMU 如何把设备对象、virtqueue 和后端准备好，这一节解决的则是 guest 如何按规范接管这台设备。两者之间由 `device_status` 串起来：QEMU 提供状态寄存器和复位路径，guest 依次写入确认、驱动、特性和就绪标记，QEMU 再在 `FEATURES_OK`、`Q_ENABLE` 和 `DRIVER_OK` 这些关键点上完成校验、提交和运行态切换。只有这条链走完，后续 virtqueue 通知与报文收发才有共同认可的前提。
