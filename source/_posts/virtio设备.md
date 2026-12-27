@@ -3046,11 +3046,21 @@ static void virtio_net_device_realize(DeviceState *dev, Error **errp)
 
 # 设备使能过程
 
-上一节结束时，`virtio_net_device_realize()` 已经创建了 `VirtIODevice`、virtqueue 和后端关联，从 QEMU 的角度看，设备模型已经完整。但此时 guest 还没有参与进来：设备处于复位状态，`device_status` 为 0，队列没有使能，guest 也尚未告诉 QEMU 自己支持哪些特性、vring 位于何处以及哪些队列可以工作。换句话说，QEMU 只是准备好了设备，真正把这份模型“交给” guest 使用的是 virtio 规范定义的设备初始化过程。
+[上一节](#启动过程)已经完成了设备资源的分配和启动，从 QEMU 的角度看设备模型已经完整，但 guest 还没有参与进来：`device_status` 仍为 0，设备处于复位状态，特性尚未协商，队列尚未使能。真正把这份模型“交给” guest 使用的，是 PCIe 与 virtio 规范共同定义的设备使能过程。
 
-[virtio standard 3.1.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-1560001) 规定了一条由 guest 驱动主导的初始化顺序：复位设备、声明自己能够驱动它、协商特性、请求设备确认特性、准备 virtqueue，最后声明一切就绪。每一步都通过 `device_status` 或传输层的公共配置结构体现出来，QEMU 则在对应的写入点完成校验、保存状态或者提交队列。这里以 modern virtio-pci 上的 virtio-net 为例，guest 侧参考 Linux 6.9-rc2，QEMU 侧参考 9.0.0-rc2，整体调用关系如下所示。
+guest 看到的设备首先是一个 PCI function，然后才是一个 virtio 设备。因此 guest 首先参考 [PCI Express Base Specification 7-Chapter7 Software Initialization and Configuration](https://pcisig.com/specification/pci-express-base-specification-revision-71)，在 [**pci_scan_single_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/pci/probe.c#L2581) 完成 PCI 部分的使能；然后参考 [virtio 1.4 §3.1.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-1560001) 在 [**virtio_pci_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_common.c) 中完成 virtio 部分的使能，整体流程如下所示：
 
-![modern virtio-pci 使能总览时序：guest 按状态位推进，QEMU 在关键写入点完成校验、队列提交与运行态切换](设备使能时序.svg)
+![virtio-net-pci设备使能流程](设备使能流程.svg)
+
+## 设备复位
+
+## 特性协商
+
+## 设备探测
+
+## virtqueue设置
+
+## 设备使能
 
 ## 状态位决定使能顺序
 

@@ -1,0 +1,297 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 2770" width="1400" height="2770" role="img" aria-describedby="seq2-desc">
+  <desc id="seq2-desc">以现代 virtio-net-pci 为例的泳道时序图：pci 使能部分包含枚举与 BAR 容量探测、资源登记与 BAR 基址写回；virtio 使能部分包含复位、ACK、DRIVER、特性协商与 FEATURES_OK、virtnet_probe 读取设备配置、MSI-X 与 virtqueue 配置、DRIVER_OK；每条消息下方标出对应的 guest 或 QEMU 关键函数。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif; fill: #1f2937; }
+    .title { font-size: 21px; font-weight: 700; fill: #0f172a; text-anchor: middle; }
+    .subtitle { font-size: 12.5px; fill: #64748b; text-anchor: middle; }
+    .part-label { font-size: 15px; font-weight: 700; }
+    .part-sub { font-size: 11.2px; fill: #475569; }
+    .sub-label { font-size: 13px; font-weight: 700; }
+    .life { stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 4 5; }
+    .lane-title { font-size: 14.5px; font-weight: 700; fill: #ffffff; text-anchor: middle; }
+    .lane-sub { font-size: 10.8px; fill: #cbd5e1; text-anchor: middle; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 1.7; }
+    .msg { font-size: 13.2px; fill: #1f2937; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; text-anchor: middle; }
+    .fn { font-family: "DejaVu Sans Mono", "Noto Sans Mono", Consolas, "Liberation Mono", monospace; font-size: 10.4px; fill: #64748b; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; text-anchor: middle; }
+  </style>
+
+  <rect x="0" y="0" width="1400" height="2770" fill="#ffffff"/>
+
+  <text class="title" x="700" y="40">以现代 virtio-net-pci 为例的设备使能流程</text>
+  <text class="subtitle" x="700" y="62">Guest Linux 6.9-rc2 · QEMU 9.0.0-rc2 · pci使能（枚举 / BAR 资源分配）→ virtio使能（复位 / 协商 / 队列 / DRIVER_OK）</text>
+
+  <!-- 顶层分区与子阶段背景框 -->
+  <rect x="20" y="146" width="1360" height="586" rx="12" fill="#eff6ff" stroke="#bfdbfe"/>
+  <rect x="20" y="742" width="1360" height="1964" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <rect x="36" y="800" width="1328" height="388" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <rect x="36" y="1200" width="1328" height="532" rx="12" fill="#fffbeb" stroke="#fde68a"/>
+  <rect x="36" y="1744" width="1328" height="244" rx="12" fill="#f0f9ff" stroke="#bae6fd"/>
+  <rect x="36" y="2000" width="1328" height="484" rx="12" fill="#eef2ff" stroke="#c7d2fe"/>
+  <rect x="36" y="2496" width="1328" height="196" rx="12" fill="#f0fdf4" stroke="#bbf7d0"/>
+
+  <!-- 生命线 -->
+  <line class="life" x1="95" y1="132" x2="95" y2="2690"/>
+  <line class="life" x1="285" y1="132" x2="285" y2="2690"/>
+  <line class="life" x1="475" y1="132" x2="475" y2="2690"/>
+  <line class="life" x1="665" y1="132" x2="665" y2="2690"/>
+  <line class="life" x1="855" y1="132" x2="855" y2="2690"/>
+  <line class="life" x1="1055" y1="132" x2="1055" y2="2690"/>
+  <line class="life" x1="1255" y1="132" x2="1255" y2="2690"/>
+
+  <text class="part-label" x="40" y="174" fill="#1d4ed8">pci使能</text>
+
+  <text class="sub-label" x="52" y="238" fill="#1d4ed8">1 · 枚举与 BAR 容量探测</text>
+
+  <path class="arrow" d="M 669 280 H 853" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="258">枚举总线与设备：读 Vendor / Device ID 与 BAR 寄存器</text>
+  <text class="fn" x="760" y="273">pci_scan_single_device() → pci_scan_device() → pci_setup_device() → pci_read_bases()</text>
+
+  <path class="arrow" d="M 669 328 H 853" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="306">关闭 IO/MEM 解码，向 BARx 写全 1 探测容量（64 位 BAR 分低/高 32 位）</text>
+  <text class="fn" x="760" y="321">__pci_read_base() → pci_write_config_word(PCI_COMMAND) / pci_write_config_dword(BARn, 0xffffffff)</text>
+
+  <path class="arrow" d="M 851 376 H 667" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="354">按 wmask 回读容量：BAR4 低 32 位 0xffffc000（16KB），高 32 位 0xffffffff</text>
+  <text class="fn" x="760" y="369">pci_default_write_config() → pci_default_read_config()</text>
+
+  <path class="arrow" d="M 669 424 H 853" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="402">写回原 BAR 值并恢复 PCI_COMMAND（BAR4 原值恢复）</text>
+  <text class="fn" x="760" y="417">__pci_read_base() 恢复 l / orig_cmd</text>
+
+  <text class="sub-label" x="52" y="478" fill="#1d4ed8">2 · 资源登记、窗口分配与 BAR 基址写回</text>
+
+  <path class="arrow" d="M 665 524 H 735 V 558 H 673" marker-end="url(#arrow)"/>
+  <text class="msg" x="753" y="530" style="text-anchor:start">资源登记与窗口分配：认领固件 BAR，在 IO / MMIO32 / MMIO64 窗口选空区间</text>
+  <text class="fn" x="753" y="546" style="text-anchor:start">pci_claim_resource() → __pci_bus_size_bridges() → pci_assign_resource() / pci_bus_alloc_resource()</text>
+
+  <path class="arrow" d="M 669 592 H 853" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="570">把窗口内基址写回 BAR1 / BAR4 配置寄存器（64 位 BAR 分低/高写入）</text>
+  <text class="fn" x="760" y="585">pci_update_resource() → pci_std_update_resource() → pci_write_config_dword()</text>
+
+  <path class="arrow" d="M 859 640 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="955" y="618">配置写分发到设备：virtio_write_config() 记录新 BAR 值</text>
+  <text class="fn" x="955" y="633">pci_host_config_write_common() → virtio_write_config() → pci_default_write_config()</text>
+
+  <path class="arrow" d="M 851 688 H 667" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="666">写入完成返回；解码位为 0，pci_bar_address() 返回 PCI_BAR_UNMAPPED，暂不映射</text>
+  <text class="fn" x="760" y="681">pci_update_mappings() → pci_default_write_config() 返回</text>
+
+  <text class="part-label" x="40" y="770" fill="#5b21b6">virtio使能</text>
+
+  <text class="sub-label" x="52" y="828" fill="#0f766e">3 · 复位、ACK 与 DRIVER：register_virtio_device() → virtio_dev_probe()（status 0x00 → 0x01 → 0x03）</text>
+
+  <path class="arrow" d="M 471 870 H 287" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="848">probe 末尾注册 virtio 设备到 virtio 总线</text>
+  <text class="fn" x="380" y="863">virtio_pci_probe() → register_virtio_device()</text>
+
+  <path class="arrow" d="M 289 918 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="896">复位设备：写 device_status = 0，等待读回 0</text>
+  <text class="fn" x="380" y="911">virtio_reset_device() → vp_reset()</text>
+
+  <path class="arrow" d="M 479 966 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="944">写 common.device_status（common + 0x14）= 0</text>
+  <text class="fn" x="765" y="959">vp_modern_set_status(mdev, 0)</text>
+
+  <path class="arrow" d="M 1059 1014 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="992">status = 0：停止 ioeventfd，复位 virtio 设备与队列</text>
+  <text class="fn" x="1155" y="1007">virtio_pci_reset() → virtio_bus_reset() → virtio_reset()</text>
+
+  <path class="arrow" d="M 479 1062 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="1040">回读 device_status 直到读回 0（冲刷复位与 MSI-X 写）</text>
+  <text class="fn" x="765" y="1055">vp_reset() → while (vp_modern_get_status(mdev)) msleep(1)</text>
+
+  <path class="arrow" d="M 289 1110 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="1088">写 ACKNOWLEDGE（status |= 0x01 → 0x01）</text>
+  <text class="fn" x="380" y="1103">virtio_add_status(dev, ACKNOWLEDGE) → vp_set_status()</text>
+
+  <path class="arrow" d="M 289 1158 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="1136">device_add() 触发总线 probe：写 DRIVER（status |= 0x02 → 0x03）</text>
+  <text class="fn" x="380" y="1151">virtio_dev_probe() → virtio_add_status(DRIVER) / vp_set_status()</text>
+
+  <text class="sub-label" x="52" y="1228" fill="#92400e">4 · 特性协商与 FEATURES_OK（virtio 1.4 §3.1.1 步骤 4–6；status 0x03 → 0x0B）</text>
+
+  <path class="arrow" d="M 289 1270 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="1248">读设备特性 device_features（64 位分两次选页）</text>
+  <text class="fn" x="380" y="1263">virtio_dev_probe() → vp_get_features()</text>
+
+  <path class="arrow" d="M 479 1318 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="1296">写 device_feature_select = 0/1，读 device_feature</text>
+  <text class="fn" x="765" y="1311">vp_modern_get_features()</text>
+
+  <path class="arrow" d="M 289 1366 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="1344">驱动特性与设备特性求交集并写回 guest_features</text>
+  <text class="fn" x="380" y="1359">virtio_dev_probe() → finalize_features() = vp_finalize_features()</text>
+
+  <path class="arrow" d="M 479 1414 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="1392">写 guest_feature_select = 0/1 → guest_feature</text>
+  <text class="fn" x="765" y="1407">vp_transport_features() · vp_modern_set_features()</text>
+
+  <path class="arrow" d="M 1059 1462 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="1440">保存 guest_features 并调用设备 set_features 校验</text>
+  <text class="fn" x="1155" y="1455">virtio_pci_common_write() → virtio_set_features()</text>
+
+  <path class="arrow" d="M 281 1510 H 97" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="190" y="1488">drv->validate：检查特性组合、MTU 与 STANDBY</text>
+  <text class="fn" x="190" y="1503">virtio_dev_probe() → virtnet_validate()</text>
+
+  <path class="arrow" d="M 99 1558 H 283" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="190" y="1536">返回；若清除了特性则再次写 guest_features</text>
+  <text class="fn" x="190" y="1551">virtio_dev_probe()（必要时第二次 finalize_features()）</text>
+
+  <path class="arrow" d="M 289 1606 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="380" y="1584">写 FEATURES_OK 并回读确认（status → 0x0B）</text>
+  <text class="fn" x="380" y="1599">virtio_features_ok() → virtio_add_status(FEATURES_OK) / vp_get_status()</text>
+
+  <path class="arrow" d="M 479 1654 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="1632">写 device_status = 0x0B；读回 device_status</text>
+  <text class="fn" x="765" y="1647">vp_modern_set_status() / vp_modern_get_status()</text>
+
+  <path class="arrow" d="M 1059 1702 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="1680">FEATURES_OK 0→1：校验特性组合，失败则不更新 status</text>
+  <text class="fn" x="1155" y="1695">virtio_set_status() → virtio_validate_features()</text>
+
+  <text class="sub-label" x="52" y="1772" fill="#3730a3">5 · drv->probe：virtnet_probe() 读取设备配置（virtio 1.4 §3.1.1 步骤 7 前半）</text>
+
+  <path class="arrow" d="M 281 1814 H 97" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="190" y="1792">调用 virtio_net 的 probe（已协商 FEATURES_OK）</text>
+  <text class="fn" x="190" y="1807">virtio_dev_probe() → drv->probe() = virtnet_probe()</text>
+
+  <path class="arrow" d="M 99 1862 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="285" y="1840">读设备配置：MAC / MTU / max_virtqueue_pairs 等</text>
+  <text class="fn" x="285" y="1855">virtnet_probe() → virtio_cread16() / virtio_cread_bytes() → vp_get()</text>
+
+  <path class="arrow" d="M 479 1910 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="1888">读 DEVICE_CFG（BAR4 + 0x2000）的设备配置字段</text>
+  <text class="fn" x="765" y="1903">vp_get() → ioread8/16/32(device + offset)</text>
+
+  <path class="arrow" d="M 1059 1958 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="1936">按偏移返回 virtio_net_config 内容</text>
+  <text class="fn" x="1155" y="1951">virtio_config_modern_readw() → virtio_net_get_config()</text>
+
+  <text class="sub-label" x="52" y="2028" fill="#4338ca">6 · MSI-X 与 virtqueue：分配向量、逐队列配置、统一使能（virtio 1.4 §4.1.5.1.2–4.1.5.1.3）</text>
+
+  <path class="arrow" d="M 99 2070 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="285" y="2048">init_vqs()：分配 RX / TX / CTRL 队列并调用 find_vqs</text>
+  <text class="fn" x="285" y="2063">virtnet_find_vqs() → virtio_find_vqs_ctx() / vp_modern_find_vqs()</text>
+
+  <path class="arrow" d="M 479 2118 H 663" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="570" y="2096">申请 MSI-X 向量：1 个 config 向量 + 每队列向量</text>
+  <text class="fn" x="570" y="2111">vp_find_vqs_msix() → vp_request_msix_vectors() / pci_alloc_irq_vectors_affinity()</text>
+
+  <path class="arrow" d="M 669 2166 H 853" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="760" y="2144">映射 BAR1 MSI-X Table，写表项 addr/data/ctrl 并置 Message Control.Enable</text>
+  <text class="fn" x="760" y="2159">msix_capability_init() → pci_write_msg_msix() · msix_table_mmio_write() / msix_write_config()</text>
+
+  <path class="arrow" d="M 851 2214 H 477" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="665" y="2192">返回已分配向量；request_irq() 注册 config 向量 IRQ</text>
+  <text class="fn" x="665" y="2207">vp_request_msix_vectors() → request_irq(pci_irq_vector())</text>
+
+  <path class="arrow" d="M 479 2262 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="2240">配置 config 中断：写 common.msix_config（0x10），回读校验 ≠ 0xffff</text>
+  <text class="fn" x="765" y="2255">vp_modern_config_vector() → VIRTIO_MSI_NO_VECTOR(0xffff)</text>
+
+  <path class="arrow" d="M 479 2310 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="2288">逐队列写 Q_SELECT / Q_SIZE、desc/avail/used 低高 32 位、Q_MSIX</text>
+  <text class="fn" x="765" y="2303">setup_vq() → vring_create_virtqueue() / vp_active_vq() / vp_modern_queue_address()</text>
+
+  <path class="arrow" d="M 1059 2358 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="2336">保存队列大小与向量；desc/avail/used 地址暂存 proxy->vqs[]</text>
+  <text class="fn" x="1155" y="2351">virtio_queue_set_num() / virtio_queue_set_vector()</text>
+
+  <path class="arrow" d="M 479 2406 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="2384">全部队列配置成功后，逐队列写 Q_ENABLE = 1</text>
+  <text class="fn" x="765" y="2399">vp_modern_find_vqs() → vp_modern_set_queue_enable(mdev, index, true)</text>
+
+  <path class="arrow" d="M 1059 2454 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="2432">Q_ENABLE：提交 vring 地址，置 enabled = 1，调用 queue_enable()</text>
+  <text class="fn" x="1155" y="2447">virtio_queue_set_rings() → virtio_queue_enable()</text>
+
+  <text class="sub-label" x="52" y="2524" fill="#166534">7 · DRIVER_OK：进入运行态（virtio 1.4 §3.1.1 步骤 8；status 0x0B → 0x0F）</text>
+
+  <path class="arrow" d="M 99 2566 H 473" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="285" y="2544">register_netdevice() 后写 DRIVER_OK（status |= 0x04 → 0x0F）</text>
+  <text class="fn" x="285" y="2559">virtnet_probe() → virtio_device_ready() / vp_set_status()</text>
+
+  <path class="arrow" d="M 479 2614 H 1053" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="765" y="2592">写 common.device_status（common + 0x14）= 0x0F</text>
+  <text class="fn" x="765" y="2607">vp_set_status() → vp_modern_set_status(mdev, status)</text>
+
+  <path class="arrow" d="M 1059 2662 H 1253" marker-end="url(#arrow)"/>
+
+  <text class="msg" x="1155" y="2640">回调 virtio_net_set_status()；启动队列 ioeventfd</text>
+  <text class="fn" x="1155" y="2655">virtio_set_status() · virtio_pci_start_ioeventfd()</text>
+
+  <!-- 泳道表头 -->
+  <rect x="7" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="95" y="100" text-anchor="middle">Guest virtio-net</text>
+  <text class="lane-sub" x="95" y="116" text-anchor="middle">virtio_net.c</text>
+
+  <rect x="197" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="285" y="100" text-anchor="middle">Guest virtio core</text>
+  <text class="lane-sub" x="285" y="116" text-anchor="middle">virtio.c</text>
+
+  <rect x="387" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="475" y="100" text-anchor="middle">Guest virtio-pci</text>
+  <text class="lane-sub" x="475" y="116" text-anchor="middle">virtio_pci_common/modern.c</text>
+
+  <rect x="577" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="665" y="100" text-anchor="middle">Guest PCI core</text>
+  <text class="lane-sub" x="665" y="116" text-anchor="middle">pci.c · setup-res.c · msi/</text>
+
+  <rect x="767" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="855" y="100" text-anchor="middle">QEMU PCI core</text>
+  <text class="lane-sub" x="855" y="116" text-anchor="middle">hw/pci/pci.c · msix.c</text>
+
+  <rect x="967" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="1055" y="100" text-anchor="middle">QEMU virtio-pci</text>
+  <text class="lane-sub" x="1055" y="116" text-anchor="middle">hw/virtio/virtio-pci.c</text>
+
+  <rect x="1167" y="78" width="176" height="52" rx="8" fill="#0f172a"/>
+  <text class="lane-title" x="1255" y="100" text-anchor="middle">QEMU virtio core</text>
+  <text class="lane-sub" x="1255" y="116" text-anchor="middle">virtio.c · virtio-net.c</text>
+
+</svg>
