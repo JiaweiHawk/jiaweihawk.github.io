@@ -3056,34 +3056,16 @@ PCI 使能由 guest 内核完成。启动后内核枚举 `virtio-net-pci`，读�
 
 ## 设备复位
 
-virtio 规范要求驱动在初始化开始时复位设备。Linux 把这一步放在 [**register_virtio_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L430) 中：先 [**virtio_reset_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L220)，再写入 `ACKNOWLEDGE`，最后 `device_add()` 触发总线 probe。
+[virtio 1.4 §3.1.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-1560001) 规定，驱动初始化设备的第一步是复位设备。[§2.4](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-240004) 进一步要求：设备完成复位后把 `device_status` 重新置 0，驱动以读到 0 作为复位完成。modern virtio-pci 通过向 common 配置区的 `device_status` 写入 0 发起复位，写完后必须读回 0，才能重新初始化设备。
+
+guest 侧，[**virtio_pci_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_common.c#L555) 在完成 modern 探测后调用 [**register_virtio_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L430)。此前 [**virtio_pci_modern_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L823) 已把 `vdev->config` 设为 [**virtio_pci_config_ops**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L800)，其中 `.reset` 指向 [**vp_reset()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L391)。`register_virtio_device()` 按规范先复位设备，再写入 `ACKNOWLEDGE`：
 
 ```c
-//#0  register_virtio_device (dev=dev@entry=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:432
-//#1  0xffffffff81695910 in virtio_pci_probe (pci_dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:595
-//#2  0xffffffff8160641d in local_pci_probe (_ddi=_ddi@entry=0xffffc90000017d28) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:324
-//#3  0xffffffff81606e89 in pci_call_probe (drv=<optimized out>, dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:392
-//#4  __pci_device_probe (drv=<optimized out>, pci_dev=0xffff888003b5e000) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:417
-//#5  pci_device_probe (dev=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:451
-//#6  0xffffffff81932472 in call_driver_probe (dev=0xffff888003b5e0c0, drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:578
-//#7  really_probe (dev=dev@entry=0xffff888003b5e0c0, drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:656
-//#8  0xffffffff8193268e in __driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:798
-//#9  0xffffffff8193272a in driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:828
-//#10 0xffffffff819329b3 in __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1214
-//#11 __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1154
-//#12 0xffffffff8193020a in bus_for_each_dev (bus=<optimized out>, start=start@entry=0x0 <fixed_percpu_data>, data=data@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, fn=fn@entry=0xffffffff81932930 <__driver_attach at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1155>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:368
-//#13 0xffffffff81931f19 in driver_attach (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1231
-//#14 0xffffffff81931637 in bus_add_driver (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:673
-//#15 0xffffffff81933a9d in driver_register (drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/driver.c:246
-//#16 0xffffffff810019e6 in do_one_initcall (fn=0xffffffff832f2420 <virtio_pci_driver_init at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:691>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1238
-//#17 0xffffffff832aa0ae in do_initcall_level (level=6, command_line=0xffff888003a593c0 "rdinit") at /home/hawk/Desktop/mqemu/kernel/init/main.c:1300
-//#18 do_initcalls () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1316
-//#19 do_basic_setup () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1335
-//#20 kernel_init_freeable () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1548
-//#21 0xffffffff81fddbd5 in kernel_init (unused=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1437
-//#22 0xffffffff810bb27f in ret_from_fork (prev=<optimized out>, regs=0xffffc90000017f58, fn=0xffffffff81fddbc0 <kernel_init at /home/hawk/Desktop/mqemu/kernel/init/main.c:1429>, fn_arg=0x0 <fixed_percpu_data>) at /home/hawk/Desktop/mqemu/kernel/arch/x86/kernel/process.c:147
-//#23 0xffffffff810022fa in ret_from_fork_asm () at /home/hawk/Desktop/mqemu/kernel/arch/x86/entry/entry_64.S:243
-//#24 0x0000000000000000 in ?? ()
+//#0  virtio_reset_device (dev=0xffff888100bee800) at drivers/virtio/virtio.c:233
+//#1  register_virtio_device (dev=dev@entry=0xffff888100bee800)
+//    at drivers/virtio/virtio.c:461
+//#2  0xffffffff81695910 in virtio_pci_probe (pci_dev=0xffff88810087d000,
+//    id=<optimized out>) at drivers/virtio/virtio_pci_common.c:595
 int register_virtio_device(struct virtio_device *dev)
 {
     ...
@@ -3093,46 +3075,31 @@ int register_virtio_device(struct virtio_device *dev)
 
     /* Acknowledge that we've seen the device. */
     virtio_add_status(dev, VIRTIO_CONFIG_S_ACKNOWLEDGE);
-
-    /*
-     * device_add() causes the bus infrastructure to look for a matching
-     * driver.
-     */
-    err = device_add(&dev->dev);
     ...
 }
 ```
 
-modern virtio-pci 的复位实现是 [**vp_reset()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L391)。它向 common 配置区的 `device_status` 写入 0，并循环读回，直到读到 0 才继续：
+[**virtio_reset_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L220) 把复位交给传输层实现，调用 `dev->config->reset()`：
 
 ```c
-//#0  vp_reset (vdev=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_modern.c:392
-//#1  0xffffffff8168ef66 in virtio_reset_device (dev=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:233
-//#2  register_virtio_device (dev=dev@entry=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:461
-//#3  0xffffffff81695910 in virtio_pci_probe (pci_dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:595
-//#4  0xffffffff8160641d in local_pci_probe (_ddi=_ddi@entry=0xffffc90000017d28) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:324
-//#5  0xffffffff81606e89 in pci_call_probe (drv=<optimized out>, dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:392
-//#6  __pci_device_probe (drv=<optimized out>, pci_dev=0xffff888003b5e000) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:417
-//#7  pci_device_probe (dev=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:451
-//#8  0xffffffff81932472 in call_driver_probe (dev=0xffff888003b5e0c0, drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:578
-//#9  really_probe (dev=dev@entry=0xffff888003b5e0c0, drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:656
-//#10 0xffffffff8193268e in __driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:798
-//#11 0xffffffff8193272a in driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:828
-//#12 0xffffffff819329b3 in __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1214
-//#13 __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1154
-//#14 0xffffffff8193020a in bus_for_each_dev (bus=<optimized out>, start=start@entry=0x0 <fixed_percpu_data>, data=data@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, fn=fn@entry=0xffffffff81932930 <__driver_attach at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1155>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:368
-//#15 0xffffffff81931f19 in driver_attach (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1231
-//#16 0xffffffff81931637 in bus_add_driver (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:673
-//#17 0xffffffff81933a9d in driver_register (drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/driver.c:246
-//#18 0xffffffff810019e6 in do_one_initcall (fn=0xffffffff832f2420 <virtio_pci_driver_init at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:691>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1238
-//#19 0xffffffff832aa0ae in do_initcall_level (level=6, command_line=0xffff888003a593c0 "rdinit") at /home/hawk/Desktop/mqemu/kernel/init/main.c:1300
-//#20 do_initcalls () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1316
-//#21 do_basic_setup () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1335
-//#22 kernel_init_freeable () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1548
-//#23 0xffffffff81fddbd5 in kernel_init (unused=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1437
-//#24 0xffffffff810bb27f in ret_from_fork (prev=<optimized out>, regs=0xffffc90000017f58, fn=0xffffffff81fddbc0 <kernel_init at /home/hawk/Desktop/mqemu/kernel/init/main.c:1429>, fn_arg=0x0 <fixed_percpu_data>) at /home/hawk/Desktop/mqemu/kernel/arch/x86/kernel/process.c:147
-//#25 0xffffffff810022fa in ret_from_fork_asm () at /home/hawk/Desktop/mqemu/kernel/arch/x86/entry/entry_64.S:243
-//#26 0x0000000000000000 in ?? ()
+void virtio_reset_device(struct virtio_device *dev)
+{
+    ...
+    dev->config->reset(dev);
+}
+```
+
+modern virtio-net-pci 的 `config->reset` 即 `vp_reset()`。[**vp_set_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L380) 在写入状态 0 时会触发 `BUG_ON(status == 0)`，因此复位走独立的 `vp_reset()`。它通过 `vp_modern_set_status()` / `vp_modern_get_status()` 读写 common 配置区的 `device_status`：先写入 0，再循环读回，直到读到 0；随后关闭 admin virtqueue，并等待尚未完成的队列与配置回调结束：
+
+```c
+//#0  vp_reset (vdev=0xffff888100bee800)
+//    at drivers/virtio/virtio_pci_modern.c:392
+//#1  0xffffffff8168ef66 in virtio_reset_device (dev=0xffff888100bee800)
+//    at drivers/virtio/virtio.c:233
+//#2  register_virtio_device (dev=dev@entry=0xffff888100bee800)
+//    at drivers/virtio/virtio.c:461
+//#3  0xffffffff81695910 in virtio_pci_probe (pci_dev=0xffff88810087d000,
+//    id=<optimized out>) at drivers/virtio/virtio_pci_common.c:595
 static void vp_reset(struct virtio_device *vdev)
 {
     struct virtio_pci_device *vp_dev = to_vp_device(vdev);
@@ -3147,27 +3114,33 @@ static void vp_reset(struct virtio_device *vdev)
      */
     while (vp_modern_get_status(mdev))
         msleep(1);
-    ...
+
+    vp_modern_avq_deactivate(vdev);
+
+    /* Flush pending VQ/configuration callbacks. */
+    vp_synchronize_vectors(vdev);
 }
 ```
 
-guest 写 `device_status` 时，KVM 把 MMIO 交给 QEMU。第一次进入 [**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1689) 的正是这次复位写，`addr=20` 对应 common 配置区中的 status 字段，写入值为 0：
+设备 realize 阶段，[**virtio_pci_device_plugged()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2089) 调用 [**virtio_pci_modern_regions_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1929)，把 common 配置区的读写回调设为 [**virtio_pci_common_read()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1594) 和 [**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1689)。guest 写 `device_status` 时，QEMU 进入 `virtio_pci_common_write()`。下面这次写的 `addr=0x14` 对应 `VIRTIO_PCI_COMMON_STATUS`（值为 20），`val=0x0` 即复位请求：
 
 ```c
-//#0  virtio_pci_common_write (opaque=0x55dcb33be5d0, addr=20, val=0, size=1) at ../hw/virtio/virtio-pci.c:1689
-//#1  0x000055dc7db10ff6 in memory_region_write_accessor (mr=0x55dcb33bf110, addr=20, value=0x7ff6988e28e8, size=1, shift=0, mask=255, attrs=...) at ../system/memory.c:497
-//#2  0x000055dc7db1134b in access_with_adjusted_size (addr=20, value=0x7ff6988e28e8, size=1, access_size_min=1, access_size_max=4, access_fn=0x55dc7db10f00 <memory_region_write_accessor>, mr=0x55dcb33bf110, attrs=...) at ../system/memory.c:573
-//#3  0x000055dc7db144a4 in memory_region_dispatch_write (mr=0x55dcb33bf110, addr=20, data=0, op=MO_8, attrs=...) at ../system/memory.c:1521
-//#4  0x000055dc7db224bc in flatview_write_continue_step (attrs=..., buf=0x7ff69a225028 "", len=1, mr_addr=20, l=0x7ff6988e29d0, mr=0x55dcb33bf110) at ../system/physmem.c:2713
-//#5  0x000055dc7db22588 in flatview_write_continue (fv=0x7ff6040825e0, addr=4273979412, attrs=..., ptr=0x7ff69a225028, len=1, mr_addr=20, l=1, mr=0x55dcb33bf110) at ../system/physmem.c:2743
-//#6  0x000055dc7db226a1 in flatview_write (fv=0x7ff6040825e0, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1) at ../system/physmem.c:2774
-//#7  0x000055dc7db22a89 in address_space_write (as=0x55dc7ec61920 <address_space_memory>, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1) at ../system/physmem.c:2894
-//#8  0x000055dc7db22aed in address_space_rw (as=0x55dc7ec61920 <address_space_memory>, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1, is_write=true) at ../system/physmem.c:2904
-//#9  0x000055dc7db78388 in kvm_cpu_exec (cpu=0x55dcb2ab2b10) at ../accel/kvm/kvm-all.c:2912
-//#10 0x000055dc7db7b28e in kvm_vcpu_thread_fn (arg=0x55dcb2ab2b10) at ../accel/kvm/kvm-accel-ops.c:50
-//#11 0x000055dc7dd55f51 in qemu_thread_start (args=0x55dcb2abc200) at ../util/qemu-thread-posix.c:541
-//#12 0x00007ff699e3973b in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:448
-//#13 0x00007ff699eb74f8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+//#0  virtio_pci_common_write (opaque=0x555557d608f0, addr=0x14, val=0x0, size=0x1) at ../hw/virtio/virtio-pci.c:1689
+//#1  0x0000555555d1eff6 in memory_region_write_accessor (mr=0x555557d61430, addr=0x14, value=0x7ffff6e758e8, size=0x1, shift=0x0, mask=0xff, attrs=...)
+//    at ../system/memory.c:497
+//#2  0x0000555555d1f34b in access_with_adjusted_size (addr=0x14, value=0x7ffff6e758e8, size=0x1, access_size_min=0x1, access_size_max=0x4,
+//    access_fn=0x555555d1ef00 <memory_region_write_accessor>, mr=0x555557d61430, attrs=...) at ../system/memory.c:573
+//#3  0x0000555555d224a4 in memory_region_dispatch_write (mr=0x555557d61430, addr=0x14, data=0x0, op=MO_8, attrs=...) at ../system/memory.c:1521
+//#4  0x0000555555d304bc in flatview_write_continue_step (attrs=..., buf=0x7ffff7fba028 "", len=0x1, mr_addr=0x14, l=0x7ffff6e759d0, mr=0x555557d61430)
+//    at ../system/physmem.c:2713
+//#5  0x0000555555d30588 in flatview_write_continue (fv=0x7ffee85bc6d0, addr=0x380000000014, attrs=..., ptr=0x7ffff7fba028, len=0x1, mr_addr=0x14, l=0x1,
+//    mr=0x555557d61430) at ../system/physmem.c:2743
+//#6  0x0000555555d306a1 in flatview_write (fv=0x7ffee85bc6d0, addr=0x380000000014, attrs=..., buf=0x7ffff7fba028, len=0x1) at ../system/physmem.c:2774
+//#7  0x0000555555d30a89 in address_space_write (as=0x555556e6f920 <address_space_memory>, addr=0x380000000014, attrs=..., buf=0x7ffff7fba028, len=0x1)
+//    at ../system/physmem.c:2894
+//#8  0x0000555555d30aed in address_space_rw (as=0x555556e6f920 <address_space_memory>, addr=0x380000000014, attrs=..., buf=0x7ffff7fba028, len=0x1, is_write=0x1)
+//    at ../system/physmem.c:2904
+//#9  0x0000555555d86388 in kvm_cpu_exec (cpu=0x55555712eb90) at ../accel/kvm/kvm-all.c:2912
 static void virtio_pci_common_write(void *opaque, hwaddr addr,
                                     uint64_t val, unsigned size)
 {
@@ -3192,26 +3165,34 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
     ...
     }
 }
+
+static uint64_t virtio_pci_common_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    ...
+    switch (addr) {
+    ...
+    case VIRTIO_PCI_COMMON_STATUS:
+        val = vdev->status;
+        break;
+    ...
+    }
+
+    return val;
+}
 ```
 
-`virtio_set_status()` 先处理状态位本身；当最终 `vdev->status` 变为 0 时，再调用 [**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2424)。后者通过 [**virtio_bus_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-bus.c#L102) 进入 [**virtio_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2127)，清空 `guest_features`、各队列的 desc/avail/used 地址和 `enabled` 标志，并调用设备类的 `reset` 回调，对 virtio-net 即 `virtio_net_reset()`：
+写入 `device_status` 时，`virtio_pci_common_write()` 按下面三步处理：
+
+1. 写入值不含 `DRIVER_OK` 时，调用 [**virtio_pci_stop_ioeventfd()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L381)，停止队列 kick 使用的 ioeventfd。首次 probe 时 ioeventfd 通常尚未启动，这一步直接返回。
+2. 调用 [**virtio_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2028)，把 `vdev->status` 更新为写入值，并回调 virtio-net 的 [**virtio_net_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L383)。
+3. 若更新后 `vdev->status == 0`，调用 [**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2425)，按规范把设备恢复到可重新初始化的状态。
+
+guest 随后通过 `virtio_pci_common_read()` 读取 `vdev->status`。QEMU 在这次 MMIO 写中同步完成复位，因此 `vp_reset()` 的等待循环通常第一次读就能得到 0。
+
+[**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2425) 先经 [**virtio_bus_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-bus.c#L102) 进入 virtio 核心复位，再释放 MSI-X vector，并清掉 PCI 层缓存的每队列 `enabled`、`reset`、`num` 以及 desc/avail/used 地址：
 
 ```c
-//#0  virtio_pci_reset (qdev=0x55dcb33be5d0) at ../hw/virtio/virtio-pci.c:2426
-//#1  0x000055dc7d8d8494 in virtio_pci_common_write (opaque=0x55dcb33be5d0, addr=20, val=0, size=1) at ../hw/virtio/virtio-pci.c:1736
-//#2  0x000055dc7db10ff6 in memory_region_write_accessor (mr=0x55dcb33bf110, addr=20, value=0x7ff6988e28e8, size=1, shift=0, mask=255, attrs=...) at ../system/memory.c:497
-//#3  0x000055dc7db1134b in access_with_adjusted_size (addr=20, value=0x7ff6988e28e8, size=1, access_size_min=1, access_size_max=4, access_fn=0x55dc7db10f00 <memory_region_write_accessor>, mr=0x55dcb33bf110, attrs=...) at ../system/memory.c:573
-//#4  0x000055dc7db144a4 in memory_region_dispatch_write (mr=0x55dcb33bf110, addr=20, data=0, op=MO_8, attrs=...) at ../system/memory.c:1521
-//#5  0x000055dc7db224bc in flatview_write_continue_step (attrs=..., buf=0x7ff69a225028 "", len=1, mr_addr=20, l=0x7ff6988e29d0, mr=0x55dcb33bf110) at ../system/physmem.c:2713
-//#6  0x000055dc7db22588 in flatview_write_continue (fv=0x7ff6040825e0, addr=4273979412, attrs=..., ptr=0x7ff69a225028, len=1, mr_addr=20, l=1, mr=0x55dcb33bf110) at ../system/physmem.c:2743
-//#7  0x000055dc7db226a1 in flatview_write (fv=0x7ff6040825e0, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1) at ../system/physmem.c:2774
-//#8  0x000055dc7db22a89 in address_space_write (as=0x55dc7ec61920 <address_space_memory>, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1) at ../system/physmem.c:2894
-//#9  0x000055dc7db22aed in address_space_rw (as=0x55dc7ec61920 <address_space_memory>, addr=4273979412, attrs=..., buf=0x7ff69a225028, len=1, is_write=true) at ../system/physmem.c:2904
-//#10 0x000055dc7db78388 in kvm_cpu_exec (cpu=0x55dcb2ab2b10) at ../accel/kvm/kvm-all.c:2912
-//#11 0x000055dc7db7b28e in kvm_vcpu_thread_fn (arg=0x55dcb2ab2b10) at ../accel/kvm/kvm-accel-ops.c:50
-//#12 0x000055dc7dd55f51 in qemu_thread_start (args=0x55dcb2abc200) at ../util/qemu-thread-posix.c:541
-//#13 0x00007ff699e3973b in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:448
-//#14 0x00007ff699eb74f8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
 static void virtio_pci_reset(DeviceState *qdev)
 {
     VirtIOPCIProxy *proxy = VIRTIO_PCI(qdev);
@@ -3230,75 +3211,146 @@ static void virtio_pci_reset(DeviceState *qdev)
         proxy->vqs[i].used[0] = proxy->vqs[i].used[1] = 0;
     }
 }
-```
 
-复位完成后，`register_virtio_device()` 写入 `ACKNOWLEDGE`，`device_status` 变为 `0x01`。对应的 guest 栈停在 [**vp_set_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L380)，此时 `status=1`：
-
-```c
-//#0  vp_set_status (vdev=vdev@entry=0xffff8880042c9800, status=1 '\001') at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_modern.c:381
-//#1  0xffffffff8168ef90 in virtio_add_status (dev=0xffff8880042c9800, status=1) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:166
-//#2  register_virtio_device (dev=dev@entry=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:464
-//#3  0xffffffff81695910 in virtio_pci_probe (pci_dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:595
-//#4  0xffffffff8160641d in local_pci_probe (_ddi=_ddi@entry=0xffffc90000017d28) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:324
-//#5  0xffffffff81606e89 in pci_call_probe (drv=<optimized out>, dev=0xffff888003b5e000, id=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:392
-//#6  __pci_device_probe (drv=<optimized out>, pci_dev=0xffff888003b5e000) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:417
-//#7  pci_device_probe (dev=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/pci/pci-driver.c:451
-//#8  0xffffffff81932472 in call_driver_probe (dev=0xffff888003b5e0c0, drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:578
-//#9  really_probe (dev=dev@entry=0xffff888003b5e0c0, drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:656
-//#10 0xffffffff8193268e in __driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:798
-//#11 0xffffffff8193272a in driver_probe_device (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, dev=dev@entry=0xffff888003b5e0c0) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:828
-//#12 0xffffffff819329b3 in __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1214
-//#13 __driver_attach (dev=0xffff888003b5e0c0, data=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1154
-//#14 0xffffffff8193020a in bus_for_each_dev (bus=<optimized out>, start=start@entry=0x0 <fixed_percpu_data>, data=data@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>, fn=fn@entry=0xffffffff81932930 <__driver_attach at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1155>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:368
-//#15 0xffffffff81931f19 in driver_attach (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1231
-//#16 0xffffffff81931637 in bus_add_driver (drv=drv@entry=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:673
-//#17 0xffffffff81933a9d in driver_register (drv=0xffffffff82be1ac8 <virtio_pci_driver+104>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/driver.c:246
-//#18 0xffffffff810019e6 in do_one_initcall (fn=0xffffffff832f2420 <virtio_pci_driver_init at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_common.c:691>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1238
-//#19 0xffffffff832aa0ae in do_initcall_level (level=6, command_line=0xffff888003a593c0 "rdinit") at /home/hawk/Desktop/mqemu/kernel/init/main.c:1300
-//#20 do_initcalls () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1316
-//#21 do_basic_setup () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1335
-//#22 kernel_init_freeable () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1548
-//#23 0xffffffff81fddbd5 in kernel_init (unused=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1437
-//#24 0xffffffff810bb27f in ret_from_fork (prev=<optimized out>, regs=0xffffc90000017f58, fn=0xffffffff81fddbc0 <kernel_init at /home/hawk/Desktop/mqemu/kernel/init/main.c:1429>, fn_arg=0x0 <fixed_percpu_data>) at /home/hawk/Desktop/mqemu/kernel/arch/x86/kernel/process.c:147
-//#25 0xffffffff810022fa in ret_from_fork_asm () at /home/hawk/Desktop/mqemu/kernel/arch/x86/entry/entry_64.S:243
-//#26 0x0000000000000000 in ?? ()
-```
-
-`device_add()` 之后，virtio 总线匹配到 `virtio_net` 驱动，进入 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L237)。它做的第一件事是写入 `DRIVER`，于是 `device_status` 变为 `0x03`：
-
-```c
-//#0  virtio_dev_probe (_d=0xffff8880042c9810) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:238
-//#1  0xffffffff81932472 in call_driver_probe (dev=0xffff8880042c9810, drv=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:578
-//#2  really_probe (dev=dev@entry=0xffff8880042c9810, drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:656
-//#3  0xffffffff8193268e in __driver_probe_device (drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>, dev=dev@entry=0xffff8880042c9810) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:798
-//#4  0xffffffff8193272a in driver_probe_device (drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>, dev=dev@entry=0xffff8880042c9810) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:828
-//#5  0xffffffff819329b3 in __driver_attach (dev=0xffff8880042c9810, data=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1214
-//#6  __driver_attach (dev=0xffff8880042c9810, data=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1154
-//#7  0xffffffff8193020a in bus_for_each_dev (bus=<optimized out>, start=start@entry=0x0 <fixed_percpu_data>, data=data@entry=0xffffffff82c10280 <virtio_net_driver>, fn=fn@entry=0xffffffff81932930 <__driver_attach at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1155>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:368
-//#8  0xffffffff81931f19 in driver_attach (drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/dd.c:1231
-//#9  0xffffffff81931637 in bus_add_driver (drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/bus.c:673
-//#10 0xffffffff81933a9d in driver_register (drv=drv@entry=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/base/driver.c:246
-//#11 0xffffffff8168ec0b in register_virtio_driver (driver=driver@entry=0xffffffff82c10280 <virtio_net_driver>) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio.c:370
-//#12 0xffffffff832fb86c in virtio_net_driver_init () at /home/hawk/Desktop/mqemu/kernel/drivers/net/virtio_net.c:5050
-//#13 0xffffffff810019e6 in do_one_initcall (fn=0xffffffff832fb800 <virtio_net_driver_init at /home/hawk/Desktop/mqemu/kernel/drivers/net/virtio_net.c:5037>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1238
-//#14 0xffffffff832aa0ae in do_initcall_level (level=6, command_line=0xffff888003a593c0 "rdinit") at /home/hawk/Desktop/mqemu/kernel/init/main.c:1300
-//#15 do_initcalls () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1316
-//#16 do_basic_setup () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1335
-//#17 kernel_init_freeable () at /home/hawk/Desktop/mqemu/kernel/init/main.c:1548
-//#18 0xffffffff81fddbd5 in kernel_init (unused=<optimized out>) at /home/hawk/Desktop/mqemu/kernel/init/main.c:1437
-//#19 0xffffffff810bb27f in ret_from_fork (prev=<optimized out>, regs=0xffffc90000017f58, fn=0xffffffff81fddbc0 <kernel_init at /home/hawk/Desktop/mqemu/kernel/init/main.c:1429>, fn_arg=0x0 <fixed_percpu_data>) at /home/hawk/Desktop/mqemu/kernel/arch/x86/kernel/process.c:147
-//#20 0xffffffff810022fa in ret_from_fork_asm () at /home/hawk/Desktop/mqemu/kernel/arch/x86/entry/entry_64.S:243
-//#21 0x0000000000000000 in ?? ()
-static int virtio_dev_probe(struct device *_d)
+void virtio_bus_reset(VirtioBusState *bus)
 {
-    ...
-    /* We have a driver! */
-    virtio_add_status(dev, VIRTIO_CONFIG_S_DRIVER);
-    ...
+    VirtIODevice *vdev = virtio_bus_get_device(bus);
+
+    DPRINTF("%s: reset device.\n", BUS(bus)->name);
+    virtio_bus_stop_ioeventfd(bus);
+    if (vdev != NULL) {
+        virtio_reset(vdev);
+    }
 }
 ```
 
-可以看到，复位和 `ACKNOWLEDGE` 发生在 virtio 设备注册期间，`DRIVER` 发生在 virtio 总线 probe 期间。这三步都还没有进入 `virtnet_probe()` 的设备私有逻辑。
+`virtio_bus_reset()` 会再次停止 ioeventfd，然后调用 [**virtio_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2127)。后者再次把状态写成 0，再调用 `VirtioDeviceClass::reset`。TYPE_VIRTIO_NET 在 [**virtio_net_class_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L4023) 中把该回调注册为 [**virtio_net_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L602)，用于恢复 promiscuous、单队列、MAC/VLAN 过滤表，并冲刷异步 TX。随后 `virtio_reset()` 清掉 `guest_features`、`queue_sel`、`status`、ISR、`config_vector` 等核心状态，并对每个队列调用 `__virtio_queue_reset()`，把 vring 地址、索引和 vector 恢复为默认值：
+
+```c
+void virtio_reset(void *opaque)
+{
+    VirtIODevice *vdev = opaque;
+    VirtioDeviceClass *k = VIRTIO_DEVICE_GET_CLASS(vdev);
+    int i;
+
+    virtio_set_status(vdev, 0);
+    if (current_cpu) {
+        /* Guest initiated reset */
+        vdev->device_endian = virtio_current_cpu_endian();
+    } else {
+        /* System reset */
+        vdev->device_endian = virtio_default_endian();
+    }
+
+    if (vdev->vhost_started && k->get_vhost) {
+        vhost_reset_device(k->get_vhost(vdev));
+    }
+
+    if (k->reset) {
+        k->reset(vdev);
+    }
+
+    vdev->start_on_kick = false;
+    vdev->started = false;
+    vdev->broken = false;
+    vdev->guest_features = 0;
+    vdev->queue_sel = 0;
+    vdev->status = 0;
+    vdev->disabled = false;
+    qatomic_set(&vdev->isr, 0);
+    vdev->config_vector = VIRTIO_NO_VECTOR;
+    virtio_notify_vector(vdev, vdev->config_vector);
+
+    for(i = 0; i < VIRTIO_QUEUE_MAX; i++) {
+        __virtio_queue_reset(vdev, i);
+    }
+}
+
+//#0  virtio_net_reset (vdev=0x555557d68de0) at ../hw/net/virtio-net.c:604
+//#1  0x0000555555d022d6 in virtio_reset (opaque=0x555557d68de0)
+//    at ../hw/virtio/virtio.c:2145
+//#2  0x0000555555ae1191 in virtio_bus_reset (bus=0x555557d68d60)
+//    at ../hw/virtio/virtio-bus.c:109
+//#3  0x0000555555ae80ee in virtio_pci_reset (qdev=0x555557d608f0)
+//    at ../hw/virtio/virtio-pci.c:2430
+//#4  0x0000555555ae6494 in virtio_pci_common_write (opaque=0x555557d608f0,
+//    addr=0x14, val=0x0, size=0x1) at ../hw/virtio/virtio-pci.c:1736
+//#5  0x0000555555d1eff6 in memory_region_write_accessor (mr=0x555557d61430,
+//    addr=0x14, value=0x7ffff6e758e8, size=0x1, shift=0x0, mask=0xff, attrs=...)
+//    at ../system/memory.c:497
+//#6  0x0000555555d1f34b in access_with_adjusted_size (addr=0x14,
+//    value=0x7ffff6e758e8, size=0x1, access_size_min=0x1, access_size_max=0x4,
+//    access_fn=0x555555d1ef00 <memory_region_write_accessor>,
+//    mr=0x555557d61430, attrs=...) at ../system/memory.c:573
+//#7  0x0000555555d224a4 in memory_region_dispatch_write (mr=0x555557d61430,
+//    addr=0x14, data=0x0, op=MO_8, attrs=...) at ../system/memory.c:1521
+//#8  0x0000555555d304bc in flatview_write_continue_step (attrs=...,
+//    buf=0x7ffff7fba028 "", len=0x1, mr_addr=0x14, l=0x7ffff6e759d0,
+//    mr=0x555557d61430) at ../system/physmem.c:2713
+//#9  0x0000555555d30588 in flatview_write_continue (fv=0x7ffee85bc6d0,
+//    addr=0x380000000014, attrs=..., ptr=0x7ffff7fba028, len=0x1, mr_addr=0x14,
+//    l=0x1, mr=0x555557d61430) at ../system/physmem.c:2743
+//#10 0x0000555555d306a1 in flatview_write (fv=0x7ffee85bc6d0,
+//    addr=0x380000000014, attrs=..., buf=0x7ffff7fba028, len=0x1)
+//    at ../system/physmem.c:2774
+//#11 0x0000555555d30a89 in address_space_write (
+//    as=0x555556e6f920 <address_space_memory>, addr=0x380000000014, attrs=...,
+//    buf=0x7ffff7fba028, len=0x1) at ../system/physmem.c:2894
+//#12 0x0000555555d30aed in address_space_rw (
+//    as=0x555556e6f920 <address_space_memory>, addr=0x380000000014, attrs=...,
+//    buf=0x7ffff7fba028, len=0x1, is_write=0x1) at ../system/physmem.c:2904
+//#13 0x0000555555d86388 in kvm_cpu_exec (cpu=0x55555712eb90)
+//    at ../accel/kvm/kvm-all.c:2912
+static void virtio_net_reset(VirtIODevice *vdev)
+{
+    VirtIONet *n = VIRTIO_NET(vdev);
+    int i;
+
+    /* Reset back to compatibility mode */
+    n->promisc = 1;
+    n->allmulti = 0;
+    n->alluni = 0;
+    n->nomulti = 0;
+    n->nouni = 0;
+    n->nobcast = 0;
+    /* multiqueue is disabled by default */
+    n->curr_queue_pairs = 1;
+    ...
+    /* Flush any MAC and VLAN filter table state */
+    ...
+    /* Flush any async TX */
+    for (i = 0;  i < n->max_queue_pairs; i++) {
+        flush_or_purge_queued_packets(qemu_get_subqueue(n->nic, i));
+    }
+}
+```
+
+这条路径会再次执行 `stop_ioeventfd` 和 `virtio_set_status(0)`。`virtio_pci_reset()` 及其向下调用完成完整清理，把设备带回可重新初始化的状态。
+
+复位返回后，`register_virtio_device()` 调用 [**virtio_add_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L163) 写入 `ACKNOWLEDGE`。它读出现状，与新位做或运算，再经 `vp_set_status()` 写回 `device_status`：
+
+```c
+void virtio_add_status(struct virtio_device *dev, unsigned int status)
+{
+    might_sleep();
+    dev->config->set_status(dev, dev->config->get_status(dev) | status);
+}
+
+static void vp_set_status(struct virtio_device *vdev, u8 status)
+{
+    struct virtio_pci_device *vp_dev = to_vp_device(vdev);
+
+    /* We should never be setting status to 0. */
+    BUG_ON(status == 0);
+    vp_modern_set_status(&vp_dev->mdev, status);
+    if (status & VIRTIO_CONFIG_S_DRIVER_OK)
+        vp_modern_avq_activate(vdev);
+}
+```
+
+QEMU 仍在 `virtio_pci_common_write()` 中处理这次写入。此时值为 1，对应 `VIRTIO_CONFIG_S_ACKNOWLEDGE`，写入值不含 `DRIVER_OK`，因此只更新 `vdev->status`。
+
+`ACKNOWLEDGE` 表示 guest 已识别该设备。特性协商从随后的 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L237) 写入 `DRIVER` 开始。
 
 ## 特性协商
 
