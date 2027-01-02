@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1520 2806" width="1520" height="2806" role="img" aria-describedby="enable-desc">
-  <desc id="enable-desc">modern virtio-net-pci 设备使能时序图。外层分为 PCI 使能与 virtio 使能：PCI 使能按枚举、探测、分配、映射展开；virtio 使能按设备复位、特性协商、设备探测、virtqueue 设置和 DRIVER_OK 展开，并标注 guest 与 QEMU 关键函数。</desc>
+  <desc id="enable-desc">modern virtio-net-pci 设备使能时序图。外层分为 PCI 使能与 virtio 使能：PCI 使能按枚举、探测、分配、映射展开；virtio 使能按设备复位、特性协商、设备探测、virtqueue 设置和 DRIVER_OK 展开。设备复位推进到 ACKNOWLEDGE，特性协商从 DRIVER 推进到 FEATURES_OK，并标注 guest 与 QEMU 关键函数。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -29,8 +29,8 @@
   <rect x="28" y="532" width="1464" height="186" rx="12" fill="#eff6ff" stroke="#bfdbfe"/>
   <rect x="16" y="744" width="1488" height="2032" rx="14" fill="#f8fffe" stroke="#5eead4" stroke-width="1.6"/>
   <text class="group" x="36" y="770" fill="#0f766e">virtio 使能</text>
-  <rect x="28" y="788" width="1464" height="420" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
-  <rect x="28" y="1216" width="1464" height="576" rx="12" fill="#fffbeb" stroke="#fde68a"/>
+  <rect x="28" y="788" width="1464" height="342" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <rect x="28" y="1138" width="1464" height="654" rx="12" fill="#fffbeb" stroke="#fde68a"/>
   <rect x="28" y="1800" width="1464" height="264" rx="12" fill="#f0f9ff" stroke="#bae6fd"/>
   <rect x="28" y="2072" width="1464" height="420" rx="12" fill="#eef2ff" stroke="#c7d2fe"/>
   <rect x="28" y="2500" width="1464" height="264" rx="12" fill="#f0fdf4" stroke="#bbf7d0"/>
@@ -60,7 +60,7 @@
   <path class="arrow" d="M 530 678 H 1110" marker-end="url(#arrow)"/>
   <text class="msg" x="820.0" y="656">解析 capability，映射 common / isr / notify / device</text>
   <text class="fn" x="820.0" y="696">vp_modern_probe()</text>
-  <text class="stage" x="44" y="810" fill="#0f766e">设备复位：status 0x00 → 0x01 → 0x03</text>
+  <text class="stage" x="44" y="810" fill="#0f766e">设备复位：status 0x00 → 0x01</text>
   <path class="arrow" d="M 510 856 H 330" marker-end="url(#arrow)"/>
   <text class="msg" x="420.0" y="834">注册 virtio 设备并开始复位</text>
   <text class="fn" x="420.0" y="874">register_virtio_device() → virtio_reset_device()</text>
@@ -73,10 +73,10 @@
   <path class="arrow" d="M 330 1090 H 1110" marker-end="url(#arrow)"/>
   <text class="msg" x="720.0" y="1068">写 ACKNOWLEDGE，status = 0x01</text>
   <text class="fn" x="720.0" y="1108">virtio_add_status(ACKNOWLEDGE) → vp_set_status()</text>
-  <path class="arrow" d="M 330 1168 H 1110" marker-end="url(#arrow)"/>
-  <text class="msg" x="720.0" y="1146">virtio 总线 probe 时写 DRIVER，status = 0x03</text>
-  <text class="fn" x="720.0" y="1186">virtio_dev_probe() → virtio_add_status(DRIVER)</text>
-  <text class="stage" x="44" y="1238" fill="#92400e">特性协商：status 0x03 → 0x0B</text>
+  <text class="stage" x="44" y="1160" fill="#92400e">特性协商：status 0x01 → 0x03 → 0x0B</text>
+  <path class="arrow" d="M 330 1206 H 1110" marker-end="url(#arrow)"/>
+  <text class="msg" x="720.0" y="1184">virtio 总线 probe 时写 DRIVER，status = 0x03</text>
+  <text class="fn" x="720.0" y="1224">virtio_dev_probe() → virtio_add_status(DRIVER)</text>
   <path class="arrow" d="M 330 1284 H 1110" marker-end="url(#arrow)"/>
   <text class="msg" x="720.0" y="1262">分两次选页读取 64 位 device_features</text>
   <text class="fn" x="720.0" y="1302">vp_modern_get_features()</text>

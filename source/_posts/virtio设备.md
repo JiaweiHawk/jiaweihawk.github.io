@@ -3337,49 +3337,100 @@ static void vp_set_status(struct virtio_device *vdev, u8 status)
 
 QEMU 仍在 `virtio_pci_common_write()` 中处理这次写入。此时值为 1，对应 `VIRTIO_CONFIG_S_ACKNOWLEDGE`，写入值不含 `DRIVER_OK`，因此只更新 `vdev->status`。
 
-`ACKNOWLEDGE` 表示 guest 已识别该设备。特性协商从随后的 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L237) 写入 `DRIVER` 开始。
+`ACKNOWLEDGE` 表示 guest 已识别该设备。`register_virtio_device()` 随后调用 `device_add()`，virtio 总线匹配到驱动后进入特性协商。
 
 ## 特性协商
 
-`device_status` 只标记初始化进行到了哪一步，真正决定双方如何工作的是 64 位特性位。modern virtio-pci 通过 common 配置区的 `device_feature_select` / `device_feature` 向 guest 暴露设备特性，guest 再通过 `guest_feature_select` / `guest_feature` 写回自己选择的子集。
+[virtio 1.4 §3.1.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-1560001) 规定，写入 `ACKNOWLEDGE` 之后，驱动依次设置 `DRIVER`、读取设备特性并写回自己接受的子集、设置 `FEATURES_OK`，再回读确认该位仍在。[§2.1](https://docs.oasis-open.org/virtio/virtio/v1.4/virtio-v1.4.html#x1-110001) 中 `DRIVER` 的值为 2，表示 guest 已经知道用哪个驱动与设备交互；`FEATURES_OK` 的值为 8，表示驱动已经确认自己理解的特性，协商结束。modern virtio-pci 通过 common 配置区的 `device_feature_select` / `device_feature` 向 guest 暴露 64 位设备特性，guest 再通过 `guest_feature_select` / `guest_feature` 写回子集。这一阶段 `device_status` 从 `0x01` 推进到 `0x03`，再推进到 `0x0B`。
 
-[**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L237) 在写入 `DRIVER` 之后读取设备特性，与驱动的 `feature_table` 求交，并保留 transport 特性，随后调用 `finalize_features`：
+[**register_virtio_device()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L430) 写入 `ACKNOWLEDGE` 后调用 `device_add()`。驱动匹配成功后，virtio 总线进入 [**virtio_dev_probe()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L237)。它先写入 `DRIVER`，再完成特性协商，最后才调用具体设备驱动的 `probe()`：
 
 ```c
 static int virtio_dev_probe(struct device *_d)
 {
-    ...
+    int err, i;
+    struct virtio_device *dev = dev_to_virtio(_d);
+    struct virtio_driver *drv = drv_to_virtio(dev->dev.driver);
+    u64 device_features;
+    u64 driver_features;
+    u64 driver_features_legacy;
+
+    /* We have a driver! */
+    virtio_add_status(dev, VIRTIO_CONFIG_S_DRIVER);
+
+    /* Figure out what features the device supports. */
     device_features = dev->config->get_features(dev);
-    ...
+
+    /* Figure out what features the driver supports. */
+    driver_features = 0;
+    for (i = 0; i < drv->feature_table_size; i++) {
+        unsigned int f = drv->feature_table[i];
+        driver_features |= (1ULL << f);
+    }
+
+    /* Some drivers have a separate feature table for virtio v1.0 */
+    if (drv->feature_table_legacy) {
+        driver_features_legacy = 0;
+        for (i = 0; i < drv->feature_table_size_legacy; i++) {
+            unsigned int f = drv->feature_table_legacy[i];
+            driver_features_legacy |= (1ULL << f);
+        }
+    } else {
+        driver_features_legacy = driver_features;
+    }
+
     if (device_features & (1ULL << VIRTIO_F_VERSION_1))
         dev->features = driver_features & device_features;
     else
         dev->features = driver_features_legacy & device_features;
 
+    /* Transport features always preserved to pass to finalize_features. */
     for (i = VIRTIO_TRANSPORT_F_START; i < VIRTIO_TRANSPORT_F_END; i++)
         if (device_features & (1ULL << i))
             __virtio_set_bit(dev, i);
 
     err = dev->config->finalize_features(dev);
-    ...
+    if (err)
+        goto err;
+
     if (drv->validate) {
         u64 features = dev->features;
+
         err = drv->validate(dev);
-        ...
+        if (err)
+            goto err;
+
+        /* Did validation change any features? Then write them again. */
         if (features != dev->features) {
             err = dev->config->finalize_features(dev);
-            ...
+            if (err)
+                goto err;
         }
     }
 
     err = virtio_features_ok(dev);
+    if (err)
+        goto err;
+    ...
+    err = drv->probe(dev);
     ...
 }
 ```
 
-guest 读取特性时，[**vp_modern_get_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern_dev.c#L396) 分两次选择 32 位页，拼出完整的 64 位 `device_features`：
+写入 `DRIVER` 时，[**virtio_add_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L163) 读出现状并与 `DRIVER` 做或运算，得到 `0x03`，再经 [**vp_set_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L380) 和 [**vp_modern_set_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern_dev.c#L482) 写入 common 配置区偏移 20 的 `device_status`。
+
+QEMU 仍由 [**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1689) 处理这次写入。值为 3，对应 `ACKNOWLEDGE | DRIVER`。写入值不含 `DRIVER_OK`，因此先停止 ioeventfd（首次 probe 时通常尚未启动），再调用 [**virtio_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2028) 更新 `vdev->status`。此时 guest 特性仍为 0，`FEATURES_OK` 也尚未置位，`virtio_set_status()` 更新状态并回调 [**virtio_net_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L383)。`virtio_net_started()` 要求 `DRIVER_OK` 已置位，队列要等到后续写入 `DRIVER_OK` 之后才进入可收发状态。
+
+`DRIVER` 置位后，`virtio_dev_probe()` 调用 `dev->config->get_features()`。modern virtio-pci 在 [**virtio_pci_config_ops**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L800) 中把该回调设为 [**vp_get_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L24)，再转到 [**vp_modern_get_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern_dev.c#L396)。它分两次选择 32 位页，拼出完整的 64 位 `device_features`：
 
 ```c
+static u64 vp_get_features(struct virtio_device *vdev)
+{
+    struct virtio_pci_device *vp_dev = to_vp_device(vdev);
+
+    return vp_modern_get_features(&vp_dev->mdev);
+}
+
 u64 vp_modern_get_features(struct virtio_pci_modern_device *mdev)
 {
     struct virtio_pci_common_cfg __iomem *cfg = mdev->common;
@@ -3394,9 +3445,13 @@ u64 vp_modern_get_features(struct virtio_pci_modern_device *mdev)
 }
 ```
 
-QEMU 在 [**virtio_pci_common_read()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1594) 中按 `dfselect` 返回 `host_features`。这些 host 特性已在设备 realize 阶段由 [**virtio_net_get_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L790) 与后端能力合并完成，guest 读到的就是这份结果：
+QEMU 侧，guest 先写 `device_feature_select`（偏移 0），[**virtio_pci_common_write()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1689) 把值记到 `proxy->dfselect`；再读 `device_feature`（偏移 4），[**virtio_pci_common_read()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L1594) 按页返回 `host_features`，并去掉 `legacy_features`。这些 host 特性已在设备 realize 阶段由 [**virtio_bus_device_plugged()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-bus.c#L43) 调用 [**virtio_net_get_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L790) 与后端能力合并完成，guest 读到的就是这份结果：
 
 ```c
+    case VIRTIO_PCI_COMMON_DFSELECT:
+        proxy->dfselect = val;
+        break;
+    ...
     case VIRTIO_PCI_COMMON_DF:
         if (proxy->dfselect <= 1) {
             VirtioDeviceClass *vdc = VIRTIO_DEVICE_GET_CLASS(vdev);
@@ -3407,7 +3462,9 @@ QEMU 在 [**virtio_pci_common_read()**](https://elixir.bootlin.com/qemu/v9.0.0-r
         break;
 ```
 
-写回 guest 特性由 [**vp_finalize_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L265) 完成。它让 virtio-ring 与 virtio-pci 再筛选一次 transport 特性，确认 `VIRTIO_F_VERSION_1` 和 common 配置区长度后，调用 `vp_modern_set_features()` 写入设备：
+读到设备特性后，`virtio_dev_probe()` 把 [**virtio_net_driver**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/net/virtio_net.c#L5018) 的 `feature_table` 展开成 `driver_features`。设备提供 `VIRTIO_F_VERSION_1` 时，用 modern 表与设备特性求交。transport 特性位 28 到 41 先按设备提供的值保留，交给 `finalize_features()` 再筛选。
+
+写回 guest 特性由 [**vp_finalize_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L265) 完成。它让 virtio-ring 与 virtio-pci 再筛选一次 transport 特性，确认 `VIRTIO_F_VERSION_1` 和 common 配置区长度后，调用 [**vp_modern_set_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern_dev.c#L437) 写入设备：
 
 ```c
 //#0  vp_finalize_features (vdev=0xffff8880042c9800) at /home/hawk/Desktop/mqemu/kernel/drivers/virtio/virtio_pci_modern.c:266
@@ -3435,16 +3492,62 @@ QEMU 在 [**virtio_pci_common_read()**](https://elixir.bootlin.com/qemu/v9.0.0-r
 //#22 0x0000000000000000 in ?? ()
 static int vp_finalize_features(struct virtio_device *vdev)
 {
-    ...
+    struct virtio_pci_device *vp_dev = to_vp_device(vdev);
+    u64 features = vdev->features;
+
+    /* Give virtio_ring a chance to accept features. */
     vring_transport_features(vdev);
+
+    /* Give virtio_pci a chance to accept features. */
     vp_transport_features(vdev, features);
-    ...
+
+    if (!__virtio_test_bit(vdev, VIRTIO_F_VERSION_1)) {
+        dev_err(&vdev->dev, "virtio: device uses modern interface "
+            "but does not have VIRTIO_F_VERSION_1\n");
+        return -EINVAL;
+    }
+
+    if (vp_check_common_size(vdev))
+        return -EINVAL;
+
     vp_modern_set_features(&vp_dev->mdev, vdev->features);
+
     return 0;
 }
 ```
 
-QEMU 收到 guest 特性写之后，进入 [**virtio_set_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2920)，再调用 virtio-net 的 [**virtio_net_set_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L986)，按协商结果设置多队列、合并接收缓冲等设备状态：
+[**vring_transport_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_ring.c#L2944) 遍历 transport 位，只保留 ring 认识的特性，例如 `VIRTIO_F_VERSION_1`、`VIRTIO_RING_F_EVENT_IDX`、`VIRTIO_F_RING_PACKED`；其余位清掉。[**vp_transport_features()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio_pci_modern.c#L212) 再按 PCI 能力接受 `VIRTIO_F_RING_RESET`、`VIRTIO_F_ADMIN_VQ` 等。modern 接口要求最终特性中仍有 `VIRTIO_F_VERSION_1`，且 common 配置区长度覆盖已接受特性所需的字段。
+
+`vp_modern_set_features()` 分两次写 `guest_feature`：先把 `guest_feature_select` 置 0 写入低 32 位，再置 1 写入高 32 位：
+
+```c
+void vp_modern_set_features(struct virtio_pci_modern_device *mdev,
+                            u64 features)
+{
+    struct virtio_pci_common_cfg __iomem *cfg = mdev->common;
+
+    vp_iowrite32(0, &cfg->guest_feature_select);
+    vp_iowrite32((u32)features, &cfg->guest_feature);
+    vp_iowrite32(1, &cfg->guest_feature_select);
+    vp_iowrite32(features >> 32, &cfg->guest_feature);
+}
+```
+
+QEMU 在 `VIRTIO_PCI_COMMON_GFSELECT`（偏移 8）记下 `proxy->gfselect`。每次写 `VIRTIO_PCI_COMMON_GF`（偏移 12）时，它把当前两页拼成 64 位值，并立即调用 [**virtio_set_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2920)。下面这次抓栈的 `addr=12`、`val=816807972` 对应低 32 位那一次写；高 32 位随后再写一次，`virtio_set_features()` 会再进入一遍：
+
+```c
+    case VIRTIO_PCI_COMMON_GFSELECT:
+        proxy->gfselect = val;
+        break;
+    case VIRTIO_PCI_COMMON_GF:
+        if (proxy->gfselect < ARRAY_SIZE(proxy->guest_features)) {
+            proxy->guest_features[proxy->gfselect] = val;
+            virtio_set_features(vdev,
+                                (((uint64_t)proxy->guest_features[1]) << 32) |
+                                proxy->guest_features[0]);
+        }
+        break;
+```
 
 ```c
 //#0  virtio_set_features (vdev=0x55dcb33c6ac0, val=816807972) at ../hw/virtio/virtio.c:2922
@@ -3464,24 +3567,106 @@ QEMU 收到 guest 特性写之后，进入 [**virtio_set_features()**](https://e
 //#14 0x00007ff699eb74f8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
 int virtio_set_features(VirtIODevice *vdev, uint64_t val)
 {
-    ...
+    int ret;
+    /*
+     * The driver must not attempt to set features after feature negotiation
+     * has finished.
+     */
     if (vdev->status & VIRTIO_CONFIG_S_FEATURES_OK) {
         return -EINVAL;
     }
     ...
     ret = virtio_set_features_nocheck(vdev, val);
     ...
+    return ret;
+}
+
+static int virtio_set_features_nocheck(VirtIODevice *vdev, uint64_t val)
+{
+    VirtioDeviceClass *k = VIRTIO_DEVICE_GET_CLASS(vdev);
+    bool bad = (val & ~(vdev->host_features)) != 0;
+
+    val &= vdev->host_features;
+    if (k->set_features) {
+        k->set_features(vdev, val);
+    }
+    vdev->guest_features = val;
+    return bad ? -1 : 0;
 }
 ```
 
-在请求设备确认之前，virtio-net 还可以通过 `virtnet_validate()` 检查特性组合。例如 MTU 小于最小值时清掉 `VIRTIO_NET_F_MTU`，缺少 MAC 特性时去掉 `VIRTIO_NET_F_STANDBY`。若校验改动了特性，`virtio_dev_probe()` 会再次调用 `finalize_features()`。
+`FEATURES_OK` 置位之后，`virtio_set_features()` 拒绝再改特性。协商尚未结束时，它进入 `virtio_set_features_nocheck()`，把 guest 写入值与 `host_features` 做与，再调用 virtio-net 的 [**virtio_net_set_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L986)，按协商结果设置多队列、合并接收缓冲和 offload 等设备状态：
+
+```c
+static void virtio_net_set_features(VirtIODevice *vdev, uint64_t features)
+{
+    VirtIONet *n = VIRTIO_NET(vdev);
+    ...
+    virtio_net_set_multiqueue(n,
+                              virtio_has_feature(features, VIRTIO_NET_F_RSS) ||
+                              virtio_has_feature(features, VIRTIO_NET_F_MQ));
+
+    virtio_net_set_mrg_rx_bufs(n,
+                               virtio_has_feature(features,
+                                                  VIRTIO_NET_F_MRG_RXBUF),
+                               virtio_has_feature(features,
+                                                  VIRTIO_F_VERSION_1),
+                               virtio_has_feature(features,
+                                                  VIRTIO_NET_F_HASH_REPORT));
+    ...
+    if (n->has_vnet_hdr) {
+        n->curr_guest_offloads =
+            virtio_net_guest_offloads_by_features(features);
+        virtio_net_apply_guest_offloads(n);
+    }
+    ...
+}
+```
+
+在请求设备确认之前，virtio-net 通过 [**virtnet_validate()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/net/virtio_net.c#L4572) 检查特性组合。规范允许这一步读取设备配置。缺少 `VIRTIO_NET_F_CTRL_VQ` 却带了依赖它的控制特性时，校验失败；MTU 小于最小值时清掉 `VIRTIO_NET_F_MTU`；有 `VIRTIO_NET_F_STANDBY` 但没有 `VIRTIO_NET_F_MAC` 时去掉 `STANDBY`。若校验改动了特性，`virtio_dev_probe()` 会再次调用 `finalize_features()`：
+
+```c
+static int virtnet_validate(struct virtio_device *vdev)
+{
+    if (!vdev->config->get) {
+        dev_err(&vdev->dev, "%s failure: config access disabled\n",
+            __func__);
+        return -EINVAL;
+    }
+
+    if (!virtnet_validate_features(vdev))
+        return -EINVAL;
+
+    if (virtio_has_feature(vdev, VIRTIO_NET_F_MTU)) {
+        int mtu = virtio_cread16(vdev,
+                     offsetof(struct virtio_net_config,
+                          mtu));
+        if (mtu < MIN_MTU)
+            __virtio_clear_bit(vdev, VIRTIO_NET_F_MTU);
+    }
+
+    if (virtio_has_feature(vdev, VIRTIO_NET_F_STANDBY) &&
+        !virtio_has_feature(vdev, VIRTIO_NET_F_MAC)) {
+        dev_warn(&vdev->dev, "device advertises feature VIRTIO_NET_F_STANDBY but not VIRTIO_NET_F_MAC, disabling standby");
+        __virtio_clear_bit(vdev, VIRTIO_NET_F_STANDBY);
+    }
+
+    return 0;
+}
+```
 
 最后由 [**virtio_features_ok()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L171) 写入 `FEATURES_OK`，并立即回读 `device_status`。只有该位仍然存在，协商才算完成，此时 `device_status` 为 `0x0B`：
 
 ```c
 static int virtio_features_ok(struct virtio_device *dev)
 {
+    unsigned int status;
+
+    might_sleep();
     ...
+    if (!virtio_has_feature(dev, VIRTIO_F_VERSION_1))
+        return 0;
+
     virtio_add_status(dev, VIRTIO_CONFIG_S_FEATURES_OK);
     status = dev->config->get_status(dev);
     if (!(status & VIRTIO_CONFIG_S_FEATURES_OK)) {
@@ -3493,11 +3678,28 @@ static int virtio_features_ok(struct virtio_device *dev)
 }
 ```
 
-QEMU 在 [**virtio_set_status()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2028) 中处理这次写入。当 `FEATURES_OK` 从 0 变为 1 时，它调用 `virtio_validate_features()`；校验失败则直接返回，不更新 `vdev->status`。guest 回读时看不到 `FEATURES_OK`，便知道设备拒绝了刚才的特性组合：
+QEMU 再次进入 `virtio_pci_common_write()`，这次值为 11，也就是 `0x0B`。它调用 `virtio_set_status()`。当 guest 已接受 `VIRTIO_F_VERSION_1`，且 `FEATURES_OK` 从 0 变为 1 时，后者调用 [**virtio_validate_features()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2010)。virtio-net 没有自己的 `validate_features`，通用检查是：设备提供了 `VIRTIO_F_IOMMU_PLATFORM` 时，guest 必须接受该特性。校验失败则直接返回，不更新 `vdev->status`。guest 回读时看不到 `FEATURES_OK`，便知道设备拒绝了刚才的特性组合：
 
 ```c
+static int virtio_validate_features(VirtIODevice *vdev)
+{
+    VirtioDeviceClass *k = VIRTIO_DEVICE_GET_CLASS(vdev);
+
+    if (virtio_host_has_feature(vdev, VIRTIO_F_IOMMU_PLATFORM) &&
+        !virtio_vdev_has_feature(vdev, VIRTIO_F_IOMMU_PLATFORM)) {
+        return -EFAULT;
+    }
+
+    if (k->validate_features) {
+        return k->validate_features(vdev);
+    } else {
+        return 0;
+    }
+}
+
 int virtio_set_status(VirtIODevice *vdev, uint8_t val)
 {
+    VirtioDeviceClass *k = VIRTIO_DEVICE_GET_CLASS(vdev);
     ...
     if (virtio_vdev_has_feature(vdev, VIRTIO_F_VERSION_1)) {
         if (!(vdev->status & VIRTIO_CONFIG_S_FEATURES_OK) &&
@@ -3510,10 +3712,15 @@ int virtio_set_status(VirtIODevice *vdev, uint8_t val)
         }
     }
     ...
+    if (k->set_status) {
+        k->set_status(vdev, val);
+    }
     vdev->status = val;
     return 0;
 }
 ```
+
+`FEATURES_OK` 被设备保留之后，`virtio_dev_probe()` 调用 `drv->probe()`，进入下一节的设备探测。
 
 ## 设备探测
 
