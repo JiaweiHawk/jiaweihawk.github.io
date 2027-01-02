@@ -3190,7 +3190,7 @@ static uint64_t virtio_pci_common_read(void *opaque, hwaddr addr,
 
 guest 随后通过 `virtio_pci_common_read()` 读取 `vdev->status`。QEMU 在这次 MMIO 写中同步完成复位，因此 `vp_reset()` 的等待循环通常第一次读就能得到 0。
 
-[**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2425) 先经 [**virtio_bus_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-bus.c#L102) 进入 virtio 核心复位，再释放 MSI-X vector，并清掉 PCI 层缓存的每队列 `enabled`、`reset`、`num` 以及 desc/avail/used 地址：
+[**virtio_pci_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-pci.c#L2425) 先经 [**virtio_bus_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio-bus.c#L102) 复位 virtio 设备状态，再复位 PCI 层面相关状态，包括释放 MSI-X vector，并清掉 PCI 层缓存的每队列 `enabled`、`reset`、`num` 以及 desc/avail/used 地址：
 
 ```c
 static void virtio_pci_reset(DeviceState *qdev)
@@ -3224,7 +3224,7 @@ void virtio_bus_reset(VirtioBusState *bus)
 }
 ```
 
-`virtio_bus_reset()` 会再次停止 ioeventfd，然后调用 [**virtio_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2127)。后者再次把状态写成 0，再调用 `VirtioDeviceClass::reset`。TYPE_VIRTIO_NET 在 [**virtio_net_class_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L4023) 中把该回调注册为 [**virtio_net_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L602)，用于恢复 promiscuous、单队列、MAC/VLAN 过滤表，并冲刷异步 TX。随后 `virtio_reset()` 清掉 `guest_features`、`queue_sel`、`status`、ISR、`config_vector` 等核心状态，并对每个队列调用 `__virtio_queue_reset()`，把 vring 地址、索引和 vector 恢复为默认值：
+而 `virtio_bus_reset()` 会再次停止 ioeventfd，然后调用 [**virtio_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/virtio/virtio.c#L2127)。后者再次把状态写成 0，再调用 `VirtioDeviceClass::reset`。TYPE_VIRTIO_NET 在 [**virtio_net_class_init()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L4023) 中把该回调注册为 [**virtio_net_reset()**](https://elixir.bootlin.com/qemu/v9.0.0-rc2/source/hw/net/virtio-net.c#L602)，用于恢复 virtio net设备状态，包括重置 promiscuous、单队列、MAC/VLAN 过滤表等。随后 `virtio_reset()` 会继续重置 virtio其余状态，包括清掉 `guest_features`、`queue_sel`、`status`、ISR、`config_vector` 等核心状态，并对每个队列调用 `__virtio_queue_reset()`，把 vring 地址、索引和 vector 恢复为默认值：
 
 ```c
 void virtio_reset(void *opaque)
@@ -3234,18 +3234,7 @@ void virtio_reset(void *opaque)
     int i;
 
     virtio_set_status(vdev, 0);
-    if (current_cpu) {
-        /* Guest initiated reset */
-        vdev->device_endian = virtio_current_cpu_endian();
-    } else {
-        /* System reset */
-        vdev->device_endian = virtio_default_endian();
-    }
-
-    if (vdev->vhost_started && k->get_vhost) {
-        vhost_reset_device(k->get_vhost(vdev));
-    }
-
+    ...
     if (k->reset) {
         k->reset(vdev);
     }
@@ -3325,9 +3314,7 @@ static void virtio_net_reset(VirtIODevice *vdev)
 }
 ```
 
-这条路径会再次执行 `stop_ioeventfd` 和 `virtio_set_status(0)`。`virtio_pci_reset()` 及其向下调用完成完整清理，把设备带回可重新初始化的状态。
-
-复位返回后，`register_virtio_device()` 调用 [**virtio_add_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L163) 写入 `ACKNOWLEDGE`。它读出现状，与新位做或运算，再经 `vp_set_status()` 写回 `device_status`：
+复位返回后，guest 在 `register_virtio_device()` 调用 [**virtio_add_status()**](https://elixir.bootlin.com/linux/v6.9-rc2/source/drivers/virtio/virtio.c#L163) 写入 `ACKNOWLEDGE`。它读出现状，与新位做或运算，再经 `vp_set_status()` 写回 `device_status`：
 
 ```c
 void virtio_add_status(struct virtio_device *dev, unsigned int status)
